@@ -121,6 +121,7 @@ export default function App() {
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [activePlayback, setActivePlayback] = useState<ActivePlayback | null>(null);
   const [showOpenSource, setShowOpenSource] = useState(false);
+  const [openSourceTab, setOpenSourceTab] = useState<'local' | 'url' | 'room'>('local');
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
   // Watch Together guest invite link flow (?room=XXXXXX)
@@ -778,6 +779,7 @@ export default function App() {
     <>
       {showOpenSource && (
         <OpenSourceModal
+          initialTab={openSourceTab}
           onClose={() => setShowOpenSource(false)}
           onPlayCustom={handlePlayCustomSource}
           onJoinRoomCode={handleEnterRoomCode}
@@ -860,7 +862,10 @@ export default function App() {
       <>
         <SignedOutLanding
           onSignIn={handleLogin}
-          onOpenSource={() => setShowOpenSource(true)}
+          onOpenSource={(tab = 'local') => {
+            setOpenSourceTab(tab);
+            setShowOpenSource(true);
+          }}
           isSigningIn={isLoggingIn}
           notice={authNotice}
         />

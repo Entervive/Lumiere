@@ -6,6 +6,7 @@ interface OpenSourceModalProps {
   onClose: () => void;
   onPlayCustom: (source: CustomPlaybackSource) => void;
   onJoinRoomCode: (code: string) => void;
+  initialTab?: 'local' | 'url' | 'room';
 }
 
 function convertSrtToVttBlob(raw: string): string {
@@ -23,8 +24,9 @@ export function OpenSourceModal({
   onClose,
   onPlayCustom,
   onJoinRoomCode,
+  initialTab = 'local',
 }: OpenSourceModalProps) {
-  const [tab, setTab] = useState<'local' | 'url' | 'room'>('local');
+  const [tab, setTab] = useState<'local' | 'url' | 'room'>(initialTab);
   const [urlInput, setUrlInput] = useState('');
   const [urlTitle, setUrlTitle] = useState('');
   const [roomCode, setRoomCode] = useState('');
