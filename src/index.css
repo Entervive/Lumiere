@@ -1,0 +1,241 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Outfit", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-cinema-black: #050505;
+  --color-cinema-surface: #111114;
+  --color-cinema-raised: #18181d;
+  --color-cinema-amber: #f2a93b;
+  --color-cinema-amber-hover: #f5b95b;
+  --color-cinema-ink: #f5f5f7;
+  --color-cinema-muted: #9ca3af;
+}
+
+@layer base {
+  html {
+    background-color: #050505;
+    color: #f5f5f7;
+    font-family: var(--font-sans);
+    color-scheme: dark;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: #050505;
+    color: #f5f5f7;
+    letter-spacing: 0.01em;
+    overflow-x: hidden;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [tabindex="0"]:focus-visible {
+    outline: 2px solid #f2a93b;
+    outline-offset: 2px;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Official-style Google Sign-In button */
+.gsi-material-button {
+  user-select: none;
+  appearance: none;
+  background-color: #f5f5f7;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 8px;
+  box-sizing: border-box;
+  color: #111114;
+  cursor: pointer;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  font-weight: 600;
+  height: 46px;
+  letter-spacing: 0.01em;
+  outline: none;
+  overflow: hidden;
+  padding: 0 22px;
+  position: relative;
+  text-align: center;
+  transition: background-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  vertical-align: middle;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.gsi-material-button:hover:not(:disabled) {
+  background-color: #ffffff;
+  box-shadow: 0 8px 28px rgba(242, 169, 59, 0.18);
+  transform: translateY(-1px);
+}
+
+.gsi-material-button:active:not(:disabled) {
+  transform: translateY(0);
+}
+
+.gsi-material-button:disabled {
+  cursor: wait;
+  opacity: 0.72;
+}
+
+.gsi-material-button-content-wrapper {
+  align-items: center;
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  height: 100%;
+  justify-content: center;
+  gap: 12px;
+  position: relative;
+}
+
+.gsi-material-button-icon {
+  height: 20px;
+  width: 20px;
+  flex-shrink: 0;
+}
+
+.gsi-material-button-contents {
+  white-space: nowrap;
+}
+
+/* Custom sleek range slider for player */
+input[type="range"].lumaire-range {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].lumaire-range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+}
+
+input[type="range"].lumaire-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 14px;
+  width: 14px;
+  border-radius: 999px;
+  background: #f2a93b;
+  margin-top: -5px;
+  box-shadow: 0 0 0 3px rgba(242, 169, 59, 0.25);
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+input[type="range"].lumaire-range:hover::-webkit-slider-thumb {
+  transform: scale(1.18);
+}
+
+input[type="range"].lumaire-range::-moz-range-thumb {
+  height: 14px;
+  width: 14px;
+  border: none;
+  border-radius: 999px;
+  background: #f2a93b;
+  box-shadow: 0 0 0 3px rgba(242, 169, 59, 0.25);
+}
+
+/* Shimmer skeleton */
+@keyframes lumaire-shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.lumaire-skeleton {
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.03) 25%,
+    rgba(255, 255, 255, 0.07) 50%,
+    rgba(255, 255, 255, 0.03) 75%
+  );
+  background-size: 200% 100%;
+  animation: lumaire-shimmer 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lumaire-skeleton {
+    animation: none;
+  }
+  .lumaire-reaction-float {
+    animation: none;
+    opacity: 1;
+  }
+  * {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Dynamic subtitle styling driven by player preferences */
+video.lumaire-video::cue {
+  font-family: var(--font-sans);
+  font-size: var(--lum-sub-size, 1.15rem);
+  color: var(--lum-sub-color, #ffffff);
+  background-color: var(--lum-sub-bg, rgba(0, 0, 0, 0.65));
+  text-shadow: 0 2px 6px rgba(0, 0, 0, 0.9);
+  border-radius: 4px;
+  padding: 0.1em 0.35em;
+  line-height: 1.4;
+}
+
+/* Floating reaction drift over video */
+@keyframes lumaire-float-reaction {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 24px, 0) scale(0.75);
+  }
+  12% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1.08);
+  }
+  28% {
+    transform: translate3d(-12px, -48px, 0) scale(1);
+  }
+  65% {
+    opacity: 0.95;
+    transform: translate3d(10px, -165px, 0) scale(0.98);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(-6px, -255px, 0) scale(0.86);
+  }
+}
+
+.lumaire-reaction-float {
+  animation: lumaire-float-reaction 2.8s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}

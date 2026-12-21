@@ -1,0 +1,1697 @@
+import express, { Request, Response } from 'express';
+import http from 'http';
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { spawn, ChildProcess } from 'child_process';
+import { Readable } from 'stream';
+import { fileURLToPath } from 'url';
+import dotenv from 'dotenv';
+import { WebSocketServer, WebSocket } from 'ws';
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+const DRIVE_FILE_ID_RE = /^[a-zA-Z0-9_-]{5,120}$/;
+const ROOM_ID_RE = /^[A-Z0-9]{6}$/;
+const SESSION_TTL_MS = 3 * 60 * 60 * 1000; // 3 hours
+const ROOM_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const EMPTY_ROOM_GRACE_MS = 15 * 60 * 1000; // 15 minutes
+const THUMB_META_TTL_MS = 15 * 60 * 1000; // 15 minutes
+const INTERNAL_NONCE_TTL_MS = 3 * 60 * 60 * 1000;
+const MAX_SESSIONS = 200;
+const MAX_ROOMS = 100;
+const MAX_CHAT_HISTORY = 100;
+
+const ALLOWED_REACTIONS = new Set(['👏', '😂', '😮', '❤️', '🔥', '😢']);
+const MEMBER_COLORS = ['#f2a93b', '#60a5fa', '#34d399', '#f472b6', '#c084fc', '#fb923c'];
+
+interface MediaSession {
+  accessToken: string;
+  userEmail?: string;
+  createdAt: number;
+  expiresAt: number;
+  thumbCache: Map<string, { url: string; cachedAt: number }>;
+}
+
+interface InternalStreamGrant {
+  accessToken: string;
+  fileId: string;
+  expiresAt: number;
+}
+
+interface RoomSubtitle {
+  id: string;
+  name: string;
+  language: string;
+  format: 'srt' | 'vtt';
+}
+
+interface RoomMedia {
+  sourceKind: 'drive' | 'url';
+  title: string;
+  subtitleLabel?: string;
+  fileId?: string;
+  mimeType?: string;
+  durationSec: number;
+  directUrl?: string;
+  isHls?: boolean;
+  hasThumbnail?: boolean;
+  subtitles: RoomSubtitle[];
+}
+
+interface RoomMember {
+  clientId: string;
+  name: string;
+  color: string;
+  isHost: boolean;
+  joinedAt: number;
+}
+
+interface RoomMessage {
+  id: string;
+  clientId: string;
+  senderName: string;
+  senderColor: string;
+  text: string;
+  sentAt: number;
+}
+
+interface RoomPlayback {
+  isPlaying: boolean;
+  positionSec: number;
+  playbackRate: number;
+  updatedAt: number;
+  updatedBy: string;
+}
+
+interface WatchRoom {
+  roomId: string;
+  hostSecret: string;
+  hostSessionId?: string;
+  hostName: string;
+  media: RoomMedia;
+  playback: RoomPlayback;
+  members: Map<string, RoomMember>;
+  sockets: Map<WebSocket, { clientId: string; isAlive: boolean; lastChatTimes: number[]; lastReactionTime: number }>;
+  messages: RoomMessage[];
+  createdAt: number;
+  expiresAt: number;
+  lastEmptyAt: number | null;
+}
+
+interface ProbeInfo {
+  videoCodec: string;
+  audioCodec: string;
+  container: string;
+  width: number;
+  height: number;
+  durationSec: number;
+  needsAudioTranscode: boolean;
+  needsVideoTranscode: boolean;
+  recommendedMode: 'direct' | 'audio-remux' | 'transcode';
+}
+
+const sessions = new Map<string, MediaSession>();
+const internalGrants = new Map<string, InternalStreamGrant>();
+const rooms = new Map<string, WatchRoom>();
+
+function generateRoomCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  for (let i = 0; i < 6; i += 1) {
+    code += chars[crypto.randomInt(0, chars.length)];
+  }
+  return rooms.has(code) ? generateRoomCode() : code;
+}
+
+function isLoopback(addr?: string): boolean {
+  if (!addr) return false;
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
+function isSafeHttpUrl(raw?: string): boolean {
+  if (!raw || typeof raw !== 'string') return false;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function sanitizePlainText(raw: unknown, maxLen: number): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, maxLen);
+}
+
+function extractBearerToken(req: Request): string | null {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  return token.length > 12 ? token : null;
+}
+
+function getValidSession(sessionId?: string): MediaSession | null {
+  if (!sessionId || !/^[a-f0-9-]{36}$/.test(sessionId)) return null;
+  const session = sessions.get(sessionId);
+  if (!session) return null;
+  if (session.expiresAt <= Date.now()) {
+    sessions.delete(sessionId);
+    return null;
+  }
+  return session;
+}
+
+function isAllowedGoogleThumbUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host.endsWith('.googleusercontent.com') ||
+      host === 'googleusercontent.com' ||
+      host.endsWith('.google.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function srtToVtt(raw: string): string {
+  const cleaned = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (cleaned.trimStart().startsWith('WEBVTT')) {
+    return cleaned;
+  }
+  const converted = cleaned.replace(
+    /(\d{2}:\d{2}:\d{2}),(\d{3})(\s*-->\s*)(\d{2}:\d{2}:\d{2}),(\d{3})/g,
+    '$1.$2$3$4.$5'
+  );
+  return `WEBVTT\n\n${converted.trim()}\n`;
+}
+
+function createInternalGrant(accessToken: string, fileId: string): string {
+  const nonce = crypto.randomBytes(24).toString('hex');
+  internalGrants.set(nonce, {
+    accessToken,
+    fileId,
+    expiresAt: Date.now() + INTERNAL_NONCE_TTL_MS,
+  });
+  return nonce;
+}
+
+function computeLivePosition(playback: RoomPlayback, now = Date.now()): number {
+  if (!playback.isPlaying) return playback.positionSec;
+  const elapsedSec = Math.max(0, (now - playback.updatedAt) / 1000);
+  return playback.positionSec + elapsedSec * playback.playbackRate;
+}
+
+function serializeRoomMedia(room: WatchRoom) {
+  const base: Record<string, unknown> = {
+    sourceKind: room.media.sourceKind,
+    title: room.media.title,
+    subtitleLabel: room.media.subtitleLabel,
+    mimeType: room.media.mimeType,
+    durationSec: room.media.durationSec,
+    isHls: Boolean(room.media.isHls),
+    hasThumbnail: Boolean(room.media.hasThumbnail),
+    subtitles: room.media.subtitles.map((s) => ({
+      id: s.id,
+      name: s.name,
+      language: s.language,
+      format: s.format,
+      url:
+        room.media.sourceKind === 'drive'
+          ? `/api/drive/room-subtitle/${room.roomId}/${encodeURIComponent(s.id)}`
+          : undefined,
+    })),
+  };
+
+  if (room.media.sourceKind === 'drive') {
+    base.directStreamUrl = `/api/drive/room-stream/${room.roomId}/direct`;
+    base.audioRemuxUrl = `/api/drive/room-stream/${room.roomId}/audio-remux`;
+    base.transcodeUrl = `/api/drive/room-stream/${room.roomId}/transcode`;
+    base.probeUrl = `/api/drive/room-probe/${room.roomId}`;
+    base.thumbUrl = room.media.hasThumbnail ? `/api/drive/room-thumb/${room.roomId}` : undefined;
+  } else {
+    base.directUrl = room.media.directUrl;
+  }
+  return base;
+}
+
+function broadcastToRoom(room: WatchRoom, payload: unknown, excludeWs?: WebSocket) {
+  const serialized = JSON.stringify(payload);
+  for (const ws of room.sockets.keys()) {
+    if (ws !== excludeWs && ws.readyState === WebSocket.OPEN) {
+      ws.send(serialized);
+    }
+  }
+}
+
+function closeRoom(roomId: string, reason = 'Host ended the watch party.') {
+  const room = rooms.get(roomId);
+  if (!room) return;
+  broadcastToRoom(room, { type: 'room:closed', reason });
+  for (const ws of room.sockets.keys()) {
+    try {
+      ws.close(1000, 'Room closed');
+    } catch {
+      // ignore
+    }
+  }
+  rooms.delete(roomId);
+}
+
+// Periodically prune expired sessions, grants, and stale/empty rooms
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, session] of sessions.entries()) {
+    if (session.expiresAt <= now) {
+      sessions.delete(id);
+      // Revoke rooms tied to expired host session
+      for (const [roomId, room] of rooms.entries()) {
+        if (room.hostSessionId === id) {
+          closeRoom(roomId, 'The host’s Google Drive session expired.');
+        }
+      }
+    }
+  }
+  for (const [nonce, grant] of internalGrants.entries()) {
+    if (grant.expiresAt <= now) internalGrants.delete(nonce);
+  }
+  for (const [roomId, room] of rooms.entries()) {
+    if (room.expiresAt <= now) {
+      closeRoom(roomId, 'This Watch Together room has expired.');
+    } else if (room.members.size === 0 && room.lastEmptyAt && now - room.lastEmptyAt > EMPTY_ROOM_GRACE_MS) {
+      rooms.delete(roomId);
+    }
+  }
+}, 5 * 60 * 1000).unref?.();
+
+async function proxyDriveDirectStream(
+  req: Request,
+  res: Response,
+  accessToken: string,
+  fileId: string,
+  onUnauthorized?: () => void
+) {
+  const controller = new AbortController();
+  req.on('close', () => controller.abort());
+
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${accessToken}`,
+  };
+  const rangeHeader = req.headers.range;
+  if (typeof rangeHeader === 'string' && /^bytes=\d*-\d*$/.test(rangeHeader.trim())) {
+    headers.Range = rangeHeader.trim();
+  }
+
+  try {
+    const upstream = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`,
+      { headers, signal: controller.signal }
+    );
+
+    if (upstream.status === 401) {
+      onUnauthorized?.();
+      res.status(401).json({ error: 'Google Drive session expired.' });
+      return;
+    }
+
+    if (!upstream.ok && upstream.status !== 206) {
+      res.status(upstream.status).json({ error: 'Failed to stream file from Google Drive.' });
+      return;
+    }
+
+    res.status(upstream.status);
+    for (const name of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'etag']) {
+      const value = upstream.headers.get(name);
+      if (value) res.setHeader(name, value);
+    }
+    if (!upstream.headers.get('accept-ranges')) {
+      res.setHeader('Accept-Ranges', 'bytes');
+    }
+    res.setHeader('Cache-Control', 'no-store');
+
+    if (!upstream.body) {
+      res.end();
+      return;
+    }
+
+    const nodeStream = Readable.fromWeb(upstream.body as unknown as import('stream/web').ReadableStream);
+    nodeStream.on('error', () => {
+      if (!res.headersSent) res.status(502).end();
+      else res.destroy();
+    });
+    nodeStream.pipe(res);
+  } catch (err: unknown) {
+    if ((err as { name?: string })?.name === 'AbortError') return;
+    console.error('Stream proxy error:', err);
+    if (!res.headersSent) res.status(502).json({ error: 'Stream interrupted.' });
+  }
+}
+
+async function runFfprobe(accessToken: string, fileId: string): Promise<ProbeInfo> {
+  const nonce = createInternalGrant(accessToken, fileId);
+  const inputUrl = `http://127.0.0.1:${PORT}/api/drive/internal/${nonce}`;
+
+  return new Promise<ProbeInfo>((resolve, reject) => {
+    const proc = spawn(
+      'ffprobe',
+      [
+        '-v',
+        'error',
+        '-print_format',
+        'json',
+        '-show_format',
+        '-show_streams',
+        inputUrl,
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      proc.kill('SIGKILL');
+      internalGrants.delete(nonce);
+      reject(new Error('Probe timed out'));
+    }, 18000);
+
+    proc.stdout.on('data', (chunk) => {
+      stdout += String(chunk);
+    });
+    proc.stderr.on('data', (chunk) => {
+      stderr += String(chunk);
+    });
+    proc.on('error', (err) => {
+      clearTimeout(timer);
+      internalGrants.delete(nonce);
+      reject(err);
+    });
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      internalGrants.delete(nonce);
+      if (code !== 0) {
+        reject(new Error(stderr.slice(0, 200) || `ffprobe exited with ${code}`));
+        return;
+      }
+      try {
+        const parsed = JSON.parse(stdout) as {
+          streams?: Array<{
+            codec_type?: string;
+            codec_name?: string;
+            width?: number;
+            height?: number;
+          }>;
+          format?: { format_name?: string; duration?: string };
+        };
+        const video = (parsed.streams || []).find((s) => s.codec_type === 'video');
+        const audio = (parsed.streams || []).find((s) => s.codec_type === 'audio');
+        const videoCodec = (video?.codec_name || '').toLowerCase();
+        const audioCodec = (audio?.codec_name || '').toLowerCase();
+        const container = (parsed.format?.format_name || '').toLowerCase();
+        const durationSec = Number(parsed.format?.duration || 0) || 0;
+
+        const browserVideoCodecs = new Set(['h264', 'vp8', 'vp9', 'av1']);
+        const browserAudioCodecs = new Set(['aac', 'mp3', 'opus', 'vorbis', 'flac', '']);
+        const needsVideoTranscode = Boolean(videoCodec && !browserVideoCodecs.has(videoCodec));
+        const needsAudioTranscode = Boolean(audioCodec && !browserAudioCodecs.has(audioCodec));
+        const nonNativeContainer = /matroska|avi|mpegts|flv|wmv/.test(container);
+
+        let recommendedMode: ProbeInfo['recommendedMode'] = 'direct';
+        if (needsVideoTranscode) {
+          recommendedMode = 'transcode';
+        } else if (needsAudioTranscode || nonNativeContainer) {
+          recommendedMode = 'audio-remux';
+        }
+
+        resolve({
+          videoCodec,
+          audioCodec,
+          container,
+          width: Number(video?.width || 0),
+          height: Number(video?.height || 0),
+          durationSec,
+          needsAudioTranscode,
+          needsVideoTranscode,
+          recommendedMode,
+        });
+      } catch {
+        reject(new Error('Failed to parse media info'));
+      }
+    });
+  });
+}
+
+function streamFfmpegTranscode(
+  req: Request,
+  res: Response,
+  accessToken: string,
+  fileId: string,
+  mode: 'audio-remux' | 'transcode',
+  startSecRaw: unknown
+) {
+  const parsedStart = Number(startSecRaw);
+  const startSec =
+    Number.isFinite(parsedStart) && parsedStart > 0
+      ? Math.min(86400, parsedStart)
+      : 0;
+
+  const nonce = createInternalGrant(accessToken, fileId);
+  const inputUrl = `http://127.0.0.1:${PORT}/api/drive/internal/${nonce}`;
+
+  const args: string[] = ['-hide_banner', '-loglevel', 'error'];
+  if (startSec > 0.25) {
+    args.push('-ss', startSec.toFixed(2));
+  }
+  args.push('-i', inputUrl, '-map', '0:v:0', '-map', '0:a:0?');
+
+  if (mode === 'audio-remux') {
+    args.push('-c:v', 'copy');
+  } else {
+    args.push(
+      '-c:v',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-crf',
+      '23',
+      '-pix_fmt',
+      'yuv420p',
+      '-maxrate',
+      '6500k',
+      '-bufsize',
+      '13000k',
+      '-g',
+      '48'
+    );
+  }
+
+  args.push(
+    '-c:a',
+    'aac',
+    '-b:a',
+    mode === 'audio-remux' ? '192k' : '160k',
+    '-ac',
+    '2',
+    '-movflags',
+    'frag_keyframe+empty_moov+default_base_moof',
+    '-f',
+    'mp4',
+    'pipe:1'
+  );
+
+  res.status(200);
+  res.setHeader('Content-Type', 'video/mp4');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Lumaire-Mode', mode);
+
+  const proc: ChildProcess = spawn('ffmpeg', args, {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  const cleanup = () => {
+    internalGrants.delete(nonce);
+    if (!proc.killed) {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  req.on('close', cleanup);
+  proc.stdout?.pipe(res);
+
+  proc.stderr?.on('data', (chunk) => {
+    const msg = String(chunk).trim();
+    if (msg) console.error('ffmpeg:', msg.slice(0, 240));
+  });
+
+  proc.on('error', (err) => {
+    console.error('ffmpeg spawn error:', err);
+    cleanup();
+    if (!res.headersSent) res.status(500).json({ error: 'Compatibility streaming unavailable.' });
+    else res.end();
+  });
+
+  proc.on('close', () => {
+    internalGrants.delete(nonce);
+    if (!res.writableEnded) res.end();
+  });
+}
+
+async function startServer() {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '128kb' }));
+
+  // Loopback-only internal stream endpoint for local ffmpeg/ffprobe child processes.
+  // Keeps Google OAuth tokens strictly out of subprocess CLI arguments.
+  app.get('/api/drive/internal/:nonce', async (req: Request, res: Response) => {
+    if (!isLoopback(req.socket.remoteAddress)) {
+      res.status(403).end();
+      return;
+    }
+    const { nonce } = req.params;
+    const grant = internalGrants.get(nonce);
+    if (!grant || grant.expiresAt <= Date.now()) {
+      internalGrants.delete(nonce);
+      res.status(404).end();
+      return;
+    }
+    await proxyDriveDirectStream(req, res, grant.accessToken, grant.fileId);
+  });
+
+  // Create opaque server-memory media session
+  app.post('/api/drive/media-session', async (req: Request, res: Response) => {
+    const accessToken = extractBearerToken(req);
+    if (!accessToken) {
+      res.status(401).json({ error: 'Missing bearer access token.' });
+      return;
+    }
+
+    try {
+      const verifyRes = await fetch(
+        'https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)',
+        { headers: { Authorization: `Bearer ${accessToken}` } }
+      );
+
+      if (!verifyRes.ok) {
+        const status = verifyRes.status === 401 ? 401 : 403;
+        res.status(status).json({ error: 'Google Drive authorization is invalid or expired.' });
+        return;
+      }
+
+      const verifyData = (await verifyRes.json()) as { user?: { emailAddress?: string } };
+      if (sessions.size >= MAX_SESSIONS) {
+        const oldestKey = sessions.keys().next().value;
+        if (oldestKey) sessions.delete(oldestKey);
+      }
+
+      const sessionId = crypto.randomUUID();
+      const now = Date.now();
+      sessions.set(sessionId, {
+        accessToken,
+        userEmail: verifyData.user?.emailAddress,
+        createdAt: now,
+        expiresAt: now + SESSION_TTL_MS,
+        thumbCache: new Map(),
+      });
+
+      res.json({ sessionId, expiresAt: now + SESSION_TTL_MS });
+    } catch (err) {
+      console.error('Error creating media session:', err);
+      res.status(502).json({ error: 'Unable to verify Google Drive session.' });
+    }
+  });
+
+  // Revoke session and close any Watch Together rooms hosted by this session
+  app.delete('/api/drive/media-session/:sessionId', (req: Request, res: Response) => {
+    const { sessionId } = req.params;
+    if (sessionId && sessions.has(sessionId)) {
+      sessions.delete(sessionId);
+      for (const [roomId, room] of rooms.entries()) {
+        if (room.hostSessionId === sessionId) {
+          closeRoom(roomId, 'The host signed out.');
+        }
+      }
+    }
+    res.status(204).end();
+  });
+
+  // Direct HTTP 206 Byte-Range streaming proxy
+  app.get('/api/drive/stream/:sessionId/:fileId', async (req: Request, res: Response) => {
+    const { sessionId, fileId } = req.params;
+    const session = getValidSession(sessionId);
+    if (!session) {
+      res.status(401).json({ error: 'Media session expired. Please reconnect Google Drive.' });
+      return;
+    }
+    if (!DRIVE_FILE_ID_RE.test(fileId)) {
+      res.status(400).json({ error: 'Invalid file identifier.' });
+      return;
+    }
+    await proxyDriveDirectStream(req, res, session.accessToken, fileId, () => {
+      sessions.delete(sessionId);
+    });
+  });
+
+  // Probe codec/container details via ffprobe
+  app.get('/api/drive/probe/:sessionId/:fileId', async (req: Request, res: Response) => {
+    const { sessionId, fileId } = req.params;
+    const session = getValidSession(sessionId);
+    if (!session) {
+      res.status(401).json({ error: 'Media session expired.' });
+      return;
+    }
+    if (!DRIVE_FILE_ID_RE.test(fileId)) {
+      res.status(400).json({ error: 'Invalid file identifier.' });
+      return;
+    }
+    try {
+      const info = await runFfprobe(session.accessToken, fileId);
+      res.json(info);
+    } catch (err) {
+      console.error('Probe failed:', err);
+      res.status(502).json({ error: 'Unable to analyze media codecs.' });
+    }
+  });
+
+  // Live fMP4 compatibility transcoding / audio remux
+  app.get('/api/drive/transcode/:sessionId/:fileId', (req: Request, res: Response) => {
+    const { sessionId, fileId } = req.params;
+    const session = getValidSession(sessionId);
+    if (!session) {
+      res.status(401).json({ error: 'Media session expired.' });
+      return;
+    }
+    if (!DRIVE_FILE_ID_RE.test(fileId)) {
+      res.status(400).json({ error: 'Invalid file identifier.' });
+      return;
+    }
+    const modeParam = req.query.mode === 'audio-remux' ? 'audio-remux' : 'transcode';
+    streamFfmpegTranscode(req, res, session.accessToken, fileId, modeParam, req.query.start);
+  });
+
+  // Subtitle proxy with SRT -> WebVTT conversion
+  app.get('/api/drive/subtitle/:sessionId/:fileId', async (req: Request, res: Response) => {
+    const { sessionId, fileId } = req.params;
+    const session = getValidSession(sessionId);
+    if (!session) {
+      res.status(401).json({ error: 'Media session expired.' });
+      return;
+    }
+    if (!DRIVE_FILE_ID_RE.test(fileId)) {
+      res.status(400).json({ error: 'Invalid subtitle file identifier.' });
+      return;
+    }
+
+    try {
+      const upstream = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`,
+        { headers: { Authorization: `Bearer ${session.accessToken}` } }
+      );
+      if (upstream.status === 401) {
+        sessions.delete(sessionId);
+        res.status(401).json({ error: 'Google Drive session expired.' });
+        return;
+      }
+      if (!upstream.ok) {
+        res.status(upstream.status).json({ error: 'Unable to load subtitle file.' });
+        return;
+      }
+      const vtt = srtToVtt(await upstream.text());
+      res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.send(vtt);
+    } catch (err) {
+      console.error('Subtitle proxy error:', err);
+      res.status(502).json({ error: 'Failed to load subtitle track.' });
+    }
+  });
+
+  const ALLOWED_META_IMG_HOSTS = new Set([
+    'm.media-amazon.com',
+    'static.tvmaze.com',
+    'upload.wikimedia.org',
+  ]);
+
+  const metadataCache = new Map<string, { data: Record<string, unknown>; cachedAt: number }>();
+  const METADATA_TTL_MS = 24 * 60 * 60 * 1000;
+  const frameCache = new Map<string, { buf: Buffer; cachedAt: number }>();
+
+  async function extractVideoFrameJpeg(accessToken: string, fileId: string): Promise<Buffer | null> {
+    const nonce = createInternalGrant(accessToken, fileId);
+    const inputUrl = `http://127.0.0.1:${PORT}/api/drive/internal/${nonce}`;
+    return new Promise((resolve) => {
+      const proc = spawn(
+        'ffmpeg',
+        [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-ss',
+          '15',
+          '-i',
+          inputUrl,
+          '-frames:v',
+          '1',
+          '-vf',
+          'scale=640:-2',
+          '-f',
+          'image2',
+          '-c:v',
+          'mjpeg',
+          '-q:v',
+          '4',
+          'pipe:1',
+        ],
+        { stdio: ['ignore', 'pipe', 'ignore'] }
+      );
+      const chunks: Buffer[] = [];
+      let size = 0;
+      const timer = setTimeout(() => {
+        proc.kill('SIGKILL');
+        internalGrants.delete(nonce);
+        resolve(null);
+      }, 9000);
+
+      proc.stdout.on('data', (chunk: Buffer) => {
+        size += chunk.length;
+        if (size < 2 * 1024 * 1024) chunks.push(chunk);
+      });
+      proc.on('error', () => {
+        clearTimeout(timer);
+        internalGrants.delete(nonce);
+        resolve(null);
+      });
+      proc.on('close', (code) => {
+        clearTimeout(timer);
+        internalGrants.delete(nonce);
+        if (code === 0 && chunks.length > 0) {
+          resolve(Buffer.concat(chunks));
+        } else {
+          resolve(null);
+        }
+      });
+    });
+  }
+
+  // Authenticated thumbnail proxy with unmodified signed-URL fallback and ffmpeg frame capture
+  async function serveDriveThumbnail(res: Response, session: MediaSession, sessionId: string, fileId: string) {
+    const now = Date.now();
+    const cached = session.thumbCache.get(fileId);
+    let thumbUrl = cached && now - cached.cachedAt < THUMB_META_TTL_MS ? cached.url : null;
+
+    const fetchDriveThumbLink = async (): Promise<string | null> => {
+      const metaRes = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=thumbnailLink&supportsAllDrives=true`,
+        { headers: { Authorization: `Bearer ${session.accessToken}` } }
+      );
+      if (metaRes.status === 401) {
+        sessions.delete(sessionId);
+        res.status(401).end();
+        return '__UNAUTHORIZED__';
+      }
+      if (!metaRes.ok) return null;
+      const meta = (await metaRes.json()) as { thumbnailLink?: string };
+      return meta.thumbnailLink || null;
+    };
+
+    const tryFetchImage = async (rawUrl: string, withAuth: boolean): Promise<globalThis.Response | null> => {
+      if (!isAllowedGoogleThumbUrl(rawUrl)) return null;
+      try {
+        const imgRes = await fetch(rawUrl, {
+          headers: withAuth ? { Authorization: `Bearer ${session.accessToken}` } : undefined,
+        });
+        const ct = imgRes.headers.get('content-type') || '';
+        if (imgRes.ok && imgRes.body && ct.startsWith('image/')) {
+          return imgRes;
+        }
+      } catch {
+        // try next fallback
+      }
+      return null;
+    };
+
+    try {
+      if (!thumbUrl) {
+        const fetched = await fetchDriveThumbLink();
+        if (fetched === '__UNAUTHORIZED__') return;
+        thumbUrl = fetched;
+        if (thumbUrl) session.thumbCache.set(fileId, { url: thumbUrl, cachedAt: now });
+      }
+
+      let imgRes: globalThis.Response | null = null;
+      if (thumbUrl) {
+        const upscaled = thumbUrl.replace(/=s\d+$/, '=s1280');
+        if (upscaled !== thumbUrl) {
+          imgRes = await tryFetchImage(upscaled, false);
+        }
+        // Fallback to exact unmodified signed Google URL
+        if (!imgRes) {
+          imgRes = await tryFetchImage(thumbUrl, false);
+        }
+        if (!imgRes) {
+          imgRes = await tryFetchImage(thumbUrl, true);
+        }
+      }
+
+      if (imgRes && imgRes.body) {
+        res.setHeader('Content-Type', imgRes.headers.get('content-type') || 'image/jpeg');
+        res.setHeader('Cache-Control', 'private, max-age=900');
+        const nodeStream = Readable.fromWeb(imgRes.body as unknown as import('stream/web').ReadableStream);
+        nodeStream.on('error', () => res.destroy());
+        nodeStream.pipe(res);
+        return;
+      }
+
+      // Last-resort real frame grab from video using ffmpeg
+      const cachedFrame = frameCache.get(fileId);
+      if (cachedFrame && now - cachedFrame.cachedAt < THUMB_META_TTL_MS) {
+        res.setHeader('Content-Type', 'image/jpeg');
+        res.setHeader('Cache-Control', 'private, max-age=900');
+        res.send(cachedFrame.buf);
+        return;
+      }
+
+      const buf = await extractVideoFrameJpeg(session.accessToken, fileId);
+      if (buf && buf.length > 0) {
+        if (frameCache.size >= 80) {
+          const oldest = frameCache.keys().next().value;
+          if (oldest) frameCache.delete(oldest);
+        }
+        frameCache.set(fileId, { buf, cachedAt: now });
+        res.setHeader('Content-Type', 'image/jpeg');
+        res.setHeader('Cache-Control', 'private, max-age=900');
+        res.send(buf);
+        return;
+      }
+
+      res.status(404).end();
+    } catch {
+      if (!res.headersSent) res.status(404).end();
+    }
+  }
+
+  app.get('/api/drive/thumb/:sessionId/:fileId', async (req: Request, res: Response) => {
+    const { sessionId, fileId } = req.params;
+    const session = getValidSession(sessionId);
+    if (!session || !DRIVE_FILE_ID_RE.test(fileId)) {
+      res.status(session ? 400 : 401).end();
+      return;
+    }
+    await serveDriveThumbnail(res, session, sessionId, fileId);
+  });
+
+  // ===== Automatic Public Movie/TV Poster & Synopsis Enrichment (No API Key Needed) =====
+
+  app.get('/api/metadata/lookup', async (req: Request, res: Response) => {
+    const titleRaw = sanitizePlainText(req.query.title, 120);
+    const kind = req.query.kind === 'series' ? 'series' : 'movie';
+    const yearNum = Number(req.query.year);
+    const year = Number.isFinite(yearNum) && yearNum >= 1900 && yearNum <= 2035 ? yearNum : undefined;
+
+    if (!titleRaw || titleRaw.length < 2) {
+      res.status(400).json({ error: 'Title is required.' });
+      return;
+    }
+
+    const cacheKey = `${kind}:${titleRaw.toLowerCase()}:${year || ''}`;
+    const cached = metadataCache.get(cacheKey);
+    if (cached && Date.now() - cached.cachedAt < METADATA_TTL_MS) {
+      res.json(cached.data);
+      return;
+    }
+
+    let posterUrl: string | undefined;
+    let backdropUrl: string | undefined;
+    let overview = '';
+    let cast = '';
+    let genres: string[] = [];
+    let matchedYear = year;
+    let matchedTitle = titleRaw;
+
+    // 1. IMDb public suggestion endpoint for crisp official movie/TV posters & cast
+    try {
+      const firstChar = titleRaw.toLowerCase().replace(/[^a-z0-9]/g, '').charAt(0) || 'x';
+      const imdbUrl = `https://v3.sg.media-imdb.com/suggestion/${firstChar}/${encodeURIComponent(
+        titleRaw
+      )}.json`;
+      const imdbRes = await fetch(imdbUrl, {
+        headers: { 'User-Agent': 'Lumaire/1.0' },
+      });
+      if (imdbRes.ok) {
+        const imdbData = (await imdbRes.json()) as {
+          d?: Array<{
+            l?: string;
+            y?: number;
+            qid?: string;
+            s?: string;
+            i?: { imageUrl?: string };
+          }>;
+        };
+        const wantedQids =
+          kind === 'series'
+            ? new Set(['tvSeries', 'tvMiniSeries', 'tvSpecial'])
+            : new Set(['movie', 'tvMovie', 'video']);
+
+        const candidates = (imdbData.d || []).filter((c) => Boolean(c.i?.imageUrl));
+        const normalizedTarget = titleRaw.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+
+        const scored = candidates
+          .map((c) => {
+            let score = 0;
+            if (c.qid && wantedQids.has(c.qid)) score += 6;
+            const cTitle = (c.l || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+            if (cTitle === normalizedTarget) score += 8;
+            else if (cTitle.startsWith(normalizedTarget) || normalizedTarget.startsWith(cTitle)) score += 4;
+            if (year && c.y) {
+              if (c.y === year) score += 10;
+              else if (Math.abs(c.y - year) === 1) score += 4;
+              else score -= 4;
+            }
+            return { c, score };
+          })
+          .sort((a, b) => b.score - a.score);
+
+        const best = scored[0]?.score >= 4 ? scored[0].c : undefined;
+        if (best?.i?.imageUrl) {
+          // Request crisp 600px wide poster and 1280px wide variant
+          const baseImg = best.i.imageUrl;
+          posterUrl = baseImg.replace(/\._V1_.*\.jpg$/i, '._V1_QL80_UX600_.jpg');
+          backdropUrl = baseImg.replace(/\._V1_.*\.jpg$/i, '._V1_QL80_UX1280_.jpg');
+          if (best.s) cast = best.s;
+          if (best.y && !matchedYear) matchedYear = best.y;
+          if (best.l) matchedTitle = best.l;
+        }
+      }
+    } catch {
+      // continue to fallback sources
+    }
+
+    // 2. TVMaze for TV series summaries, genres, and fallback poster
+    if (kind === 'series') {
+      try {
+        const tvRes = await fetch(
+          `https://api.tvmaze.com/singlesearch/shows?q=${encodeURIComponent(titleRaw)}`
+        );
+        if (tvRes.ok) {
+          const tv = (await tvRes.json()) as {
+            name?: string;
+            premiered?: string;
+            genres?: string[];
+            summary?: string;
+            image?: { original?: string; medium?: string };
+          };
+          if (tv.summary) {
+            overview = tv.summary.replace(/<[^>]+>/g, '').trim();
+          }
+          if (Array.isArray(tv.genres) && tv.genres.length > 0) {
+            genres = tv.genres.slice(0, 4);
+          }
+          if (!posterUrl && (tv.image?.original || tv.image?.medium)) {
+            posterUrl = tv.image.original || tv.image.medium;
+          }
+          if (!matchedYear && tv.premiered) {
+            const yr = Number(tv.premiered.slice(0, 4));
+            if (yr >= 1900) matchedYear = yr;
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    // 3. Wikipedia REST summary for movie synopses (and poster fallback)
+    if (!overview || !posterUrl) {
+      try {
+        const slug = encodeURIComponent(titleRaw.replace(/\s+/g, '_'));
+        const wikiRes = await fetch(
+          `https://en.wikipedia.org/api/rest_v1/page/summary/${slug}`,
+          { headers: { 'User-Agent': 'Lumaire/1.0' } }
+        );
+        if (wikiRes.ok) {
+          const wiki = (await wikiRes.json()) as {
+            extract?: string;
+            type?: string;
+            thumbnail?: { source?: string };
+            originalimage?: { source?: string };
+          };
+          if (wiki.type === 'standard') {
+            if (!overview && wiki.extract) {
+              const firstPara = wiki.extract.split('\n')[0].trim();
+              if (firstPara.length <= 420) {
+                overview = firstPara;
+              } else {
+                const clipped = firstPara.slice(0, 420);
+                const lastSentence = Math.max(clipped.lastIndexOf('. '), clipped.lastIndexOf('! '), clipped.lastIndexOf('? '));
+                if (lastSentence >= 140) {
+                  overview = clipped.slice(0, lastSentence + 1).trim();
+                } else {
+                  const lastSpace = clipped.lastIndexOf(' ');
+                  overview = `${(lastSpace > 0 ? clipped.slice(0, lastSpace) : clipped).trim()}…`;
+                }
+              }
+            }
+            if (!posterUrl && (wiki.originalimage?.source || wiki.thumbnail?.source)) {
+              const rawWikiImg = wiki.originalimage?.source || wiki.thumbnail?.source;
+              if (rawWikiImg) posterUrl = rawWikiImg.split('?')[0];
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    const wrapProxy = (u?: string) => {
+      if (!u) return undefined;
+      try {
+        const parsed = new URL(u);
+        if (parsed.protocol === 'https:' && ALLOWED_META_IMG_HOSTS.has(parsed.hostname.toLowerCase())) {
+          return `/api/metadata/image?url=${encodeURIComponent(u)}`;
+        }
+      } catch {
+        return undefined;
+      }
+      return undefined;
+    };
+
+    const result = {
+      matchedTitle,
+      year: matchedYear,
+      posterUrl: wrapProxy(posterUrl),
+      backdropUrl: wrapProxy(backdropUrl || posterUrl),
+      overview,
+      cast,
+      genres,
+      found: Boolean(posterUrl || overview),
+    };
+
+    if (metadataCache.size >= 400) {
+      const oldest = metadataCache.keys().next().value;
+      if (oldest) metadataCache.delete(oldest);
+    }
+    metadataCache.set(cacheKey, { data: result, cachedAt: Date.now() });
+
+    res.json(result);
+  });
+
+  // Strict allowlisted image proxy for movie/TV posters (enables reliable display + canvas color extraction)
+  app.get('/api/metadata/image', async (req: Request, res: Response) => {
+    const raw = typeof req.query.url === 'string' ? req.query.url : '';
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      res.status(400).end();
+      return;
+    }
+    if (parsed.protocol !== 'https:' || !ALLOWED_META_IMG_HOSTS.has(parsed.hostname.toLowerCase())) {
+      res.status(403).end();
+      return;
+    }
+
+    try {
+      const upstream = await fetch(parsed.toString(), {
+        headers: { 'User-Agent': 'Lumaire/1.0' },
+      });
+      const ct = upstream.headers.get('content-type') || '';
+      if (!upstream.ok || !upstream.body || !ct.startsWith('image/')) {
+        res.status(404).end();
+        return;
+      }
+      res.setHeader('Content-Type', ct);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      const nodeStream = Readable.fromWeb(upstream.body as unknown as import('stream/web').ReadableStream);
+      nodeStream.on('error', () => res.destroy());
+      nodeStream.pipe(res);
+    } catch {
+      if (!res.headersSent) res.status(404).end();
+    }
+  });
+
+  // ===== Watch Together Rooms REST API =====
+
+  app.post('/api/rooms', (req: Request, res: Response) => {
+    const body = req.body as {
+      hostName?: unknown;
+      hostSessionId?: unknown;
+      media?: {
+        sourceKind?: unknown;
+        title?: unknown;
+        subtitleLabel?: unknown;
+        fileId?: unknown;
+        mimeType?: unknown;
+        durationSec?: unknown;
+        directUrl?: unknown;
+        isHls?: unknown;
+        hasThumbnail?: unknown;
+        subtitles?: Array<{ id?: unknown; name?: unknown; language?: unknown; format?: unknown }>;
+      };
+      initialPositionSec?: unknown;
+      isPlaying?: unknown;
+    };
+
+    const rawMedia = body?.media;
+    if (!rawMedia || (rawMedia.sourceKind !== 'drive' && rawMedia.sourceKind !== 'url')) {
+      res.status(400).json({ error: 'Only Google Drive or direct HTTPS videos can be shared in a Watch Together room.' });
+      return;
+    }
+
+    let hostSessionId: string | undefined;
+    let fileId: string | undefined;
+    let directUrl: string | undefined;
+
+    if (rawMedia.sourceKind === 'drive') {
+      const sid = typeof body.hostSessionId === 'string' ? body.hostSessionId : '';
+      const session = getValidSession(sid);
+      if (!session) {
+        res.status(401).json({ error: 'Please sign in with Google Drive before hosting a room.' });
+        return;
+      }
+      if (typeof rawMedia.fileId !== 'string' || !DRIVE_FILE_ID_RE.test(rawMedia.fileId)) {
+        res.status(400).json({ error: 'Invalid Google Drive file ID.' });
+        return;
+      }
+      hostSessionId = sid;
+      fileId = rawMedia.fileId;
+    } else {
+      if (!isSafeHttpUrl(rawMedia.directUrl as string)) {
+        res.status(400).json({ error: 'Please provide a valid http or https video URL.' });
+        return;
+      }
+      directUrl = rawMedia.directUrl as string;
+    }
+
+    if (rooms.size >= MAX_ROOMS) {
+      const oldestKey = rooms.keys().next().value;
+      if (oldestKey) closeRoom(oldestKey, 'Server room limit reached.');
+    }
+
+    const subtitles: RoomSubtitle[] = Array.isArray(rawMedia.subtitles)
+      ? rawMedia.subtitles
+          .filter(
+            (s): s is { id: string; name?: string; language?: string; format?: string } =>
+              typeof s?.id === 'string' && DRIVE_FILE_ID_RE.test(s.id)
+          )
+          .slice(0, 12)
+          .map((s) => ({
+            id: s.id,
+            name: sanitizePlainText(s.name, 120) || 'Subtitles',
+            language: sanitizePlainText(s.language, 40) || 'Subtitles',
+            format: s.format === 'vtt' ? 'vtt' : 'srt',
+          }))
+      : [];
+
+    const roomId = generateRoomCode();
+    const hostSecret = crypto.randomBytes(24).toString('hex');
+    const hostName = sanitizePlainText(body.hostName, 32) || 'Host';
+    const now = Date.now();
+    const initialPos = Number(body.initialPositionSec);
+
+    const room: WatchRoom = {
+      roomId,
+      hostSecret,
+      hostSessionId,
+      hostName,
+      media: {
+        sourceKind: rawMedia.sourceKind,
+        title: sanitizePlainText(rawMedia.title, 140) || 'Untitled',
+        subtitleLabel: sanitizePlainText(rawMedia.subtitleLabel, 140) || undefined,
+        fileId,
+        mimeType: sanitizePlainText(rawMedia.mimeType, 80) || undefined,
+        durationSec: Math.max(0, Number(rawMedia.durationSec) || 0),
+        directUrl,
+        isHls: Boolean(rawMedia.isHls),
+        hasThumbnail: Boolean(rawMedia.hasThumbnail),
+        subtitles,
+      },
+      playback: {
+        isPlaying: Boolean(body.isPlaying),
+        positionSec: Number.isFinite(initialPos) && initialPos > 0 ? initialPos : 0,
+        playbackRate: 1,
+        updatedAt: now,
+        updatedBy: hostName,
+      },
+      members: new Map(),
+      sockets: new Map(),
+      messages: [],
+      createdAt: now,
+      expiresAt: now + ROOM_TTL_MS,
+      lastEmptyAt: now,
+    };
+
+    rooms.set(roomId, room);
+
+    res.status(201).json({
+      roomId,
+      hostSecret,
+      invitePath: `/?room=${roomId}`,
+      hostName,
+      media: serializeRoomMedia(room),
+      playback: room.playback,
+    });
+  });
+
+  app.get('/api/rooms/:roomId', (req: Request, res: Response) => {
+    const roomId = String(req.params.roomId || '').toUpperCase();
+    if (!ROOM_ID_RE.test(roomId)) {
+      res.status(400).json({ error: 'Invalid room code.' });
+      return;
+    }
+    const room = rooms.get(roomId);
+    if (!room || room.expiresAt <= Date.now()) {
+      res.status(404).json({ error: 'This Watch Together room was not found or has ended.' });
+      return;
+    }
+    res.json({
+      roomId: room.roomId,
+      hostName: room.hostName,
+      memberCount: room.members.size,
+      media: serializeRoomMedia(room),
+      playback: {
+        ...room.playback,
+        positionSec: computeLivePosition(room.playback),
+      },
+      serverNow: Date.now(),
+    });
+  });
+
+  app.delete('/api/rooms/:roomId', (req: Request, res: Response) => {
+    const roomId = String(req.params.roomId || '').toUpperCase();
+    const room = rooms.get(roomId);
+    if (!room) {
+      res.status(204).end();
+      return;
+    }
+    const secret = extractBearerToken(req);
+    if (!secret || secret !== room.hostSecret) {
+      res.status(403).json({ error: 'Only the host can close this room.' });
+      return;
+    }
+    closeRoom(roomId, 'The host ended the Watch Together session.');
+    res.status(204).end();
+  });
+
+  // Guest read-only stream relay for a room's single shared Drive video
+  app.get('/api/drive/room-stream/:roomId/:mode', async (req: Request, res: Response) => {
+    const roomId = String(req.params.roomId || '').toUpperCase();
+    const mode = req.params.mode;
+    const room = rooms.get(roomId);
+    if (!room || room.expiresAt <= Date.now() || room.media.sourceKind !== 'drive' || !room.media.fileId || !room.hostSessionId) {
+      res.status(404).json({ error: 'Room stream is no longer available.' });
+      return;
+    }
+    const session = getValidSession(room.hostSessionId);
+    if (!session) {
+      closeRoom(roomId, 'The host’s Google Drive session expired.');
+      res.status(401).json({ error: 'Host session expired.' });
+      return;
+    }
+
+    if (mode === 'direct') {
+      await proxyDriveDirectStream(req, res, session.accessToken, room.media.fileId, () => {
+        closeRoom(roomId, 'The host’s Google Drive session expired.');
+      });
+    } else if (mode === 'audio-remux' || mode === 'transcode') {
+      streamFfmpegTranscode(req, res, session.accessToken, room.media.fileId, mode, req.query.start);
+    } else {
+      res.status(400).json({ error: 'Unsupported stream mode.' });
+    }
+  });
+
+  app.get('/api/drive/room-probe/:roomId', async (req: Request, res: Response) => {
+    const roomId = String(req.params.roomId || '').toUpperCase();
+    const room = rooms.get(roomId);
+    if (!room || room.media.sourceKind !== 'drive' || !room.media.fileId || !room.hostSessionId) {
+      res.status(404).json({ error: 'Room stream unavailable.' });
+      return;
+    }
+    const session = getValidSession(room.hostSessionId);
+    if (!session) {
+      res.status(401).json({ error: 'Host session expired.' });
+      return;
+    }
+    try {
+      const info = await runFfprobe(session.accessToken, room.media.fileId);
+      res.json(info);
+    } catch {
+      res.status(502).json({ error: 'Unable to probe stream.' });
+    }
+  });
+
+  app.get('/api/drive/room-thumb/:roomId', async (req: Request, res: Response) => {
+    const roomId = String(req.params.roomId || '').toUpperCase();
+    const room = rooms.get(roomId);
+    if (!room || room.media.sourceKind !== 'drive' || !room.media.fileId || !room.hostSessionId) {
+      res.status(404).end();
+      return;
+    }
+    const session = getValidSession(room.hostSessionId);
+    if (!session) {
+      res.status(401).end();
+      return;
+    }
+    await serveDriveThumbnail(res, session, room.hostSessionId, room.media.fileId);
+  });
+
+  app.get('/api/drive/room-subtitle/:roomId/:subId', async (req: Request, res: Response) => {
+    const roomId = String(req.params.roomId || '').toUpperCase();
+    const { subId } = req.params;
+    const room = rooms.get(roomId);
+    if (!room || !room.hostSessionId) {
+      res.status(404).end();
+      return;
+    }
+    const allowed = room.media.subtitles.some((s) => s.id === subId);
+    if (!allowed || !DRIVE_FILE_ID_RE.test(subId)) {
+      res.status(404).end();
+      return;
+    }
+    const session = getValidSession(room.hostSessionId);
+    if (!session) {
+      res.status(401).end();
+      return;
+    }
+    try {
+      const upstream = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(subId)}?alt=media&supportsAllDrives=true`,
+        { headers: { Authorization: `Bearer ${session.accessToken}` } }
+      );
+      if (!upstream.ok) {
+        res.status(upstream.status).end();
+        return;
+      }
+      res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.send(srtToVtt(await upstream.text()));
+    } catch {
+      res.status(502).end();
+    }
+  });
+
+  // Health check
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true });
+  });
+
+  // Mount Vite middleware in dev, dist static in production
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      const indexFile = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        res.sendFile(indexFile);
+      } else {
+        res.status(404).send('Build output not found.');
+      }
+    });
+  }
+
+  // Create HTTP server and attach WebSocket hub for Watch Together
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ server, path: '/ws/rooms' });
+
+  wss.on('connection', (ws: WebSocket) => {
+    let joinedRoom: WatchRoom | null = null;
+    let clientId = '';
+
+    ws.on('pong', () => {
+      if (joinedRoom) {
+        const meta = joinedRoom.sockets.get(ws);
+        if (meta) meta.isAlive = true;
+      }
+    });
+
+    ws.on('message', (rawBuf) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(String(rawBuf)) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      const type = msg.type;
+
+      if (type === 'room:join') {
+        const roomId = String(msg.roomId || '').toUpperCase();
+        const room = rooms.get(roomId);
+        if (!room || room.expiresAt <= Date.now()) {
+          ws.send(JSON.stringify({ type: 'room:error', message: 'Room not found or expired.' }));
+          ws.close();
+          return;
+        }
+
+        const cid = sanitizePlainText(msg.clientId, 64) || crypto.randomUUID();
+        const name = sanitizePlainText(msg.name, 32) || 'Guest';
+        const isHost = Boolean(typeof msg.hostSecret === 'string' && msg.hostSecret === room.hostSecret);
+
+        joinedRoom = room;
+        clientId = cid;
+        room.lastEmptyAt = null;
+
+        const existingMember = room.members.get(cid);
+        const color =
+          existingMember?.color || MEMBER_COLORS[room.members.size % MEMBER_COLORS.length];
+
+        const member: RoomMember = {
+          clientId: cid,
+          name,
+          color,
+          isHost: existingMember?.isHost || isHost,
+          joinedAt: existingMember?.joinedAt || Date.now(),
+        };
+
+        room.members.set(cid, member);
+        room.sockets.set(ws, {
+          clientId: cid,
+          isAlive: true,
+          lastChatTimes: [],
+          lastReactionTime: 0,
+        });
+
+        // Initial authoritative state sync
+        ws.send(
+          JSON.stringify({
+            type: 'room:init',
+            roomId: room.roomId,
+            selfClientId: cid,
+            isHost: member.isHost,
+            hostName: room.hostName,
+            media: serializeRoomMedia(room),
+            playback: {
+              ...room.playback,
+              positionSec: computeLivePosition(room.playback),
+            },
+            members: Array.from(room.members.values()),
+            messages: room.messages,
+            serverNow: Date.now(),
+          })
+        );
+
+        broadcastToRoom(
+          room,
+          {
+            type: 'room:presence',
+            members: Array.from(room.members.values()),
+          },
+          ws
+        );
+        return;
+      }
+
+      if (!joinedRoom || !clientId) return;
+      const socketMeta = joinedRoom.sockets.get(ws);
+      const member = joinedRoom.members.get(clientId);
+      if (!socketMeta || !member) return;
+
+      if (type === 'room:sync-request') {
+        ws.send(
+          JSON.stringify({
+            type: 'playback:update',
+            playback: {
+              ...joinedRoom.playback,
+              positionSec: computeLivePosition(joinedRoom.playback),
+            },
+            serverNow: Date.now(),
+          })
+        );
+        return;
+      }
+
+      if (type === 'playback:update') {
+        const isPlaying = Boolean(msg.isPlaying);
+        const rawPos = Number(msg.positionSec);
+        const rawRate = Number(msg.playbackRate);
+        const positionSec = Number.isFinite(rawPos) && rawPos >= 0 ? Math.min(86400, rawPos) : joinedRoom.playback.positionSec;
+        const playbackRate =
+          Number.isFinite(rawRate) && rawRate >= 0.5 && rawRate <= 2 ? rawRate : joinedRoom.playback.playbackRate;
+
+        joinedRoom.playback = {
+          isPlaying,
+          positionSec,
+          playbackRate,
+          updatedAt: Date.now(),
+          updatedBy: member.name,
+        };
+
+        broadcastToRoom(
+          joinedRoom,
+          {
+            type: 'playback:update',
+            playback: joinedRoom.playback,
+            serverNow: Date.now(),
+          },
+          ws
+        );
+        return;
+      }
+
+      if (type === 'playback:change-media') {
+        if (typeof msg.hostSecret !== 'string' || msg.hostSecret !== joinedRoom.hostSecret) {
+          return;
+        }
+        const nextMedia = msg.media as {
+          sourceKind?: unknown;
+          title?: unknown;
+          subtitleLabel?: unknown;
+          fileId?: unknown;
+          mimeType?: unknown;
+          durationSec?: unknown;
+          hasThumbnail?: unknown;
+          subtitles?: Array<{ id?: unknown; name?: unknown; language?: unknown; format?: unknown }>;
+        };
+        if (nextMedia?.sourceKind === 'drive' && typeof nextMedia.fileId === 'string' && DRIVE_FILE_ID_RE.test(nextMedia.fileId)) {
+          joinedRoom.media = {
+            sourceKind: 'drive',
+            title: sanitizePlainText(nextMedia.title, 140) || 'Untitled',
+            subtitleLabel: sanitizePlainText(nextMedia.subtitleLabel, 140) || undefined,
+            fileId: nextMedia.fileId,
+            mimeType: sanitizePlainText(nextMedia.mimeType, 80) || undefined,
+            durationSec: Math.max(0, Number(nextMedia.durationSec) || 0),
+            hasThumbnail: Boolean(nextMedia.hasThumbnail),
+            subtitles: Array.isArray(nextMedia.subtitles)
+              ? nextMedia.subtitles
+                  .filter(
+                    (s): s is { id: string; name?: string; language?: string; format?: string } =>
+                      typeof s?.id === 'string' && DRIVE_FILE_ID_RE.test(s.id)
+                  )
+                  .slice(0, 12)
+                  .map((s) => ({
+                    id: s.id,
+                    name: sanitizePlainText(s.name, 120) || 'Subtitles',
+                    language: sanitizePlainText(s.language, 40) || 'Subtitles',
+                    format: s.format === 'vtt' ? 'vtt' : 'srt',
+                  }))
+              : [],
+          };
+          joinedRoom.playback = {
+            isPlaying: true,
+            positionSec: 0,
+            playbackRate: 1,
+            updatedAt: Date.now(),
+            updatedBy: member.name,
+          };
+          broadcastToRoom(joinedRoom, {
+            type: 'playback:change-media',
+            media: serializeRoomMedia(joinedRoom),
+            playback: joinedRoom.playback,
+            serverNow: Date.now(),
+          });
+        }
+        return;
+      }
+
+      if (type === 'chat:send') {
+        const now = Date.now();
+        socketMeta.lastChatTimes = socketMeta.lastChatTimes.filter((t) => now - t < 5000);
+        if (socketMeta.lastChatTimes.length >= 6) return;
+
+        const text = sanitizePlainText(msg.text, 400);
+        if (!text) return;
+        const msgId = sanitizePlainText(msg.id, 64) || crypto.randomUUID();
+        if (joinedRoom.messages.some((m) => m.id === msgId)) return; // idempotent
+
+        socketMeta.lastChatTimes.push(now);
+        const chatMsg: RoomMessage = {
+          id: msgId,
+          clientId,
+          senderName: member.name,
+          senderColor: member.color,
+          text,
+          sentAt: now,
+        };
+        joinedRoom.messages.push(chatMsg);
+        if (joinedRoom.messages.length > MAX_CHAT_HISTORY) {
+          joinedRoom.messages = joinedRoom.messages.slice(-MAX_CHAT_HISTORY);
+        }
+
+        broadcastToRoom(joinedRoom, { type: 'chat:message', message: chatMsg });
+        return;
+      }
+
+      if (type === 'reaction:send') {
+        const now = Date.now();
+        if (now - socketMeta.lastReactionTime < 220) return;
+        const emoji = typeof msg.emoji === 'string' ? msg.emoji : '';
+        if (!ALLOWED_REACTIONS.has(emoji)) return;
+        socketMeta.lastReactionTime = now;
+
+        broadcastToRoom(joinedRoom, {
+          type: 'reaction:burst',
+          reaction: {
+            id: crypto.randomUUID(),
+            emoji,
+            senderName: member.name,
+            senderColor: member.color,
+          },
+        });
+      }
+    });
+
+    ws.on('close', () => {
+      if (!joinedRoom) return;
+      joinedRoom.sockets.delete(ws);
+
+      // Keep member if they still have another open tab/socket
+      const stillConnected = Array.from(joinedRoom.sockets.values()).some(
+        (meta) => meta.clientId === clientId
+      );
+      if (!stillConnected) {
+        joinedRoom.members.delete(clientId);
+      }
+      if (joinedRoom.members.size === 0) {
+        joinedRoom.lastEmptyAt = Date.now();
+      }
+      broadcastToRoom(joinedRoom, {
+        type: 'room:presence',
+        members: Array.from(joinedRoom.members.values()),
+      });
+    });
+  });
+
+  // WebSocket heartbeat
+  setInterval(() => {
+    for (const room of rooms.values()) {
+      for (const [ws, meta] of room.sockets.entries()) {
+        if (!meta.isAlive) {
+          ws.terminate();
+          continue;
+        }
+        meta.isAlive = false;
+        try {
+          ws.ping();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }, 30000).unref?.();
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Lumaire server + Watch Together WebSocket running on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start Lumaire server:', err);
+  process.exit(1);
+});

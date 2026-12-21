@@ -1,0 +1,6 @@
+{
+  "name": "Lumaire",
+  "description": "A serverless personal cloud cinema library that streams your Google Drive video folders with automatic movie and show grouping, Up Next tracking, and mood-based filtering.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
