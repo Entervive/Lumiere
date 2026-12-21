@@ -947,6 +947,43 @@ export function DetailModal({
             </section>
           )}
 
+          {/* TV Series Extras & Featurettes (never counted as Movies) */}
+          {item.kind === 'series' && item.extras && item.extras.length > 0 && (
+            <section className="pt-6 border-t border-white/8">
+              <h3 className="font-display text-lg font-semibold text-[#f5f5f7] mb-3">
+                Extras & Featurettes
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {item.extras.map((ex) => (
+                  <button
+                    key={ex.id}
+                    type="button"
+                    onClick={() => onPlay(item, ex.file)}
+                    className="flex items-center gap-3 p-3 rounded-xl bg-[#111114] border border-white/8 hover:border-white/22 hover:bg-white/[0.04] text-left transition-colors cursor-pointer group/ex"
+                  >
+                    <div className="w-9 h-9 rounded-lg bg-white/8 group-hover/ex:bg-[#f2a93b]/20 flex items-center justify-center shrink-0 transition-colors">
+                      <Play className="w-3.5 h-3.5 text-[#f5f5f7] group-hover/ex:text-[#f2a93b] fill-current ml-0.5" aria-hidden="true" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm font-medium text-[#f5f5f7] truncate group-hover/ex:text-[#f2a93b] transition-colors">
+                        {ex.title}
+                      </p>
+                      <p className="text-[11px] text-[#9ca3af] font-mono tabular-nums truncate">
+                        {[
+                          ex.seasonNumber ? `Season ${ex.seasonNumber}` : '',
+                          ex.durationSec > 0 ? formatDuration(ex.durationSec) : '',
+                          ex.resolution,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </p>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
+
           {/* Internal library-only recommendations */}
           {similarItems.length > 0 && (
             <section className="pt-6 border-t border-white/8">

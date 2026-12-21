@@ -117,6 +117,8 @@ export interface ParsedMeta {
   resolution: '4K' | '1440p' | '1080p' | '720p' | 'SD' | '';
   tags: string[];
   isEpisode: boolean;
+  isExtra?: boolean;
+  isSample?: boolean;
   seriesTitle?: string;
   seasonNumber?: number;
   episodeNumber?: number;
@@ -136,6 +138,15 @@ export interface LibraryEpisode {
 export interface LibrarySeason {
   seasonNumber: number;
   episodes: LibraryEpisode[];
+}
+
+export interface LibraryExtra {
+  id: string;
+  title: string;
+  file: MediaFile;
+  durationSec: number;
+  resolution: string;
+  seasonNumber?: number;
 }
 
 export interface LibraryMovie {
@@ -166,6 +177,7 @@ export interface LibrarySeries {
   tags: string[];
   folderPath: string;
   seasons: LibrarySeason[];
+  extras?: LibraryExtra[];
   episodeCount: number;
   primaryFileId: string; // thumbnail representative
   addedAt: number;

@@ -724,11 +724,91 @@ async function startServer() {
     'upload.wikimedia.org',
   ]);
 
+  const CACHE_ROOT = path.resolve(__dirname, '.cache');
+  const POSTER_CACHE_DIR = path.join(CACHE_ROOT, 'posters');
+  const META_CACHE_DIR = path.join(CACHE_ROOT, 'metadata');
+  const FRAME_CACHE_DIR = path.join(CACHE_ROOT, 'frames');
+  try {
+    fs.mkdirSync(POSTER_CACHE_DIR, { recursive: true });
+    fs.mkdirSync(META_CACHE_DIR, { recursive: true });
+    fs.mkdirSync(FRAME_CACHE_DIR, { recursive: true });
+  } catch {
+    // ignore if read-only fs
+  }
+
+  const hashCacheKey = (key: string) =>
+    crypto.createHash('sha256').update(key).digest('hex');
+
   const metadataCache = new Map<string, { data: Record<string, unknown>; cachedAt: number }>();
-  const METADATA_TTL_MS = 24 * 60 * 60 * 1000;
+  const METADATA_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days for hits
+  const METADATA_MISS_TTL_MS = 60 * 60 * 1000; // 1 hour for misses
+  const inFlightImages = new Map<string, Promise<{ buf: Buffer; contentType: string } | null>>();
   const frameCache = new Map<string, { buf: Buffer; cachedAt: number }>();
 
+  const readMetaDiskCache = (cacheKey: string): { data: Record<string, unknown>; cachedAt: number } | null => {
+    const mem = metadataCache.get(cacheKey);
+    if (mem) {
+      const ttl = (mem.data as { found?: boolean }).found ? METADATA_TTL_MS : METADATA_MISS_TTL_MS;
+      if (Date.now() - mem.cachedAt < ttl) return mem;
+      metadataCache.delete(cacheKey);
+    }
+    try {
+      const fp = path.join(META_CACHE_DIR, `${hashCacheKey(cacheKey)}.json`);
+      if (!fs.existsSync(fp)) return null;
+      const parsed = JSON.parse(fs.readFileSync(fp, 'utf8')) as {
+        data?: Record<string, unknown>;
+        cachedAt?: number;
+      };
+      if (!parsed.data || typeof parsed.cachedAt !== 'number') return null;
+      const ttl = (parsed.data as { found?: boolean }).found ? METADATA_TTL_MS : METADATA_MISS_TTL_MS;
+      if (Date.now() - parsed.cachedAt >= ttl) return null;
+      const entry = { data: parsed.data, cachedAt: parsed.cachedAt };
+      metadataCache.set(cacheKey, entry);
+      return entry;
+    } catch {
+      return null;
+    }
+  };
+
+  const writeMetaDiskCache = (cacheKey: string, data: Record<string, unknown>) => {
+    const entry = { data, cachedAt: Date.now() };
+    if (metadataCache.size >= 400) {
+      const oldest = metadataCache.keys().next().value;
+      if (oldest) metadataCache.delete(oldest);
+    }
+    metadataCache.set(cacheKey, entry);
+    try {
+      const fp = path.join(META_CACHE_DIR, `${hashCacheKey(cacheKey)}.json`);
+      fs.writeFileSync(fp, JSON.stringify(entry), 'utf8');
+    } catch {
+      // ignore disk write errors
+    }
+  };
+
+  // Limit concurrent ffmpeg frame grabs to avoid saturating CPU / Drive bandwidth
+  let activeFrameJobs = 0;
+  const MAX_CONCURRENT_FRAME_JOBS = 2;
+  const frameJobWaiters: Array<() => void> = [];
+  const acquireFrameSlot = (): Promise<void> =>
+    new Promise((resolve) => {
+      if (activeFrameJobs < MAX_CONCURRENT_FRAME_JOBS) {
+        activeFrameJobs += 1;
+        resolve();
+      } else {
+        frameJobWaiters.push(() => {
+          activeFrameJobs += 1;
+          resolve();
+        });
+      }
+    });
+  const releaseFrameSlot = () => {
+    activeFrameJobs = Math.max(0, activeFrameJobs - 1);
+    const next = frameJobWaiters.shift();
+    if (next) next();
+  };
+
   async function extractVideoFrameJpeg(accessToken: string, fileId: string): Promise<Buffer | null> {
+    await acquireFrameSlot();
     const nonce = createInternalGrant(accessToken, fileId);
     const inputUrl = `http://127.0.0.1:${PORT}/api/drive/internal/${nonce}`;
     return new Promise((resolve) => {
@@ -793,6 +873,7 @@ async function startServer() {
           return null;
         } finally {
           internalGrants.delete(nonce);
+          releaseFrameSlot();
         }
       };
 
@@ -869,13 +950,29 @@ async function startServer() {
         return;
       }
 
-      // Last-resort real frame grab from video using ffmpeg
+      // Last-resort real frame grab from video using ffmpeg (cached on disk + in memory)
       const cachedFrame = frameCache.get(fileId);
       if (cachedFrame && now - cachedFrame.cachedAt < THUMB_META_TTL_MS) {
         res.setHeader('Content-Type', 'image/jpeg');
-        res.setHeader('Cache-Control', 'private, max-age=900');
+        res.setHeader('Cache-Control', 'private, max-age=86400');
         res.send(cachedFrame.buf);
         return;
+      }
+
+      const diskFramePath = path.join(FRAME_CACHE_DIR, `${fileId}.jpg`);
+      try {
+        if (fs.existsSync(diskFramePath)) {
+          const buf = fs.readFileSync(diskFramePath);
+          if (buf.length > 2600) {
+            frameCache.set(fileId, { buf, cachedAt: now });
+            res.setHeader('Content-Type', 'image/jpeg');
+            res.setHeader('Cache-Control', 'private, max-age=86400');
+            res.send(buf);
+            return;
+          }
+        }
+      } catch {
+        // continue to extract
       }
 
       const buf = await extractVideoFrameJpeg(session.accessToken, fileId);
@@ -885,8 +982,13 @@ async function startServer() {
           if (oldest) frameCache.delete(oldest);
         }
         frameCache.set(fileId, { buf, cachedAt: now });
+        try {
+          fs.writeFileSync(diskFramePath, buf);
+        } catch {
+          // ignore
+        }
         res.setHeader('Content-Type', 'image/jpeg');
-        res.setHeader('Cache-Control', 'private, max-age=900');
+        res.setHeader('Cache-Control', 'private, max-age=86400');
         res.send(buf);
         return;
       }
@@ -1027,8 +1129,8 @@ async function startServer() {
     const cacheKey = imdbIdParam
       ? `imdb:${imdbIdParam}:${kind}`
       : `${kind}:${titleRaw.toLowerCase()}:${year || ''}`;
-    const cached = metadataCache.get(cacheKey);
-    if (cached && Date.now() - cached.cachedAt < METADATA_TTL_MS) {
+    const cached = readMetaDiskCache(cacheKey);
+    if (cached) {
       res.json(cached.data);
       return;
     }
@@ -1251,12 +1353,7 @@ async function startServer() {
       found: Boolean(posterUrl || overview || imdbId),
     };
 
-    if (metadataCache.size >= 400) {
-      const oldest = metadataCache.keys().next().value;
-      if (oldest) metadataCache.delete(oldest);
-    }
-    metadataCache.set(cacheKey, { data: result, cachedAt: Date.now() });
-
+    writeMetaDiskCache(cacheKey, result);
     res.json(result);
   });
 
@@ -1300,7 +1397,7 @@ async function startServer() {
     }
   });
 
-  // Strict allowlisted image proxy for movie/TV posters (enables reliable display + canvas color extraction)
+  // Strict allowlisted image proxy with persistent disk cache (never re-downloads cached posters/stills)
   app.get('/api/metadata/image', async (req: Request, res: Response) => {
     const raw = typeof req.query.url === 'string' ? req.query.url : '';
     let parsed: URL;
@@ -1315,23 +1412,70 @@ async function startServer() {
       return;
     }
 
+    const urlStr = parsed.toString();
+    const key = hashCacheKey(urlStr);
+    const dataPath = path.join(POSTER_CACHE_DIR, key);
+    const metaPath = `${dataPath}.ct`;
+
+    // 1. Serve instantly from persistent disk cache
     try {
-      const upstream = await fetch(parsed.toString(), {
-        headers: { 'User-Agent': 'Lumaire/1.0' },
-      });
-      const ct = upstream.headers.get('content-type') || '';
-      if (!upstream.ok || !upstream.body || !ct.startsWith('image/')) {
-        res.status(404).end();
-        return;
+      if (fs.existsSync(dataPath) && fs.existsSync(metaPath)) {
+        const ct = fs.readFileSync(metaPath, 'utf8').trim() || 'image/jpeg';
+        const buf = fs.readFileSync(dataPath);
+        if (buf.length > 0 && ct.startsWith('image/')) {
+          res.setHeader('Content-Type', ct);
+          res.setHeader('Cache-Control', 'public, max-age=2592000, immutable');
+          res.setHeader('X-Lumaire-Cache', 'HIT');
+          res.send(buf);
+          return;
+        }
       }
-      res.setHeader('Content-Type', ct);
-      res.setHeader('Cache-Control', 'public, max-age=86400');
-      const nodeStream = Readable.fromWeb(upstream.body as unknown as import('stream/web').ReadableStream);
-      nodeStream.on('error', () => res.destroy());
-      nodeStream.pipe(res);
     } catch {
-      if (!res.headersSent) res.status(404).end();
+      // fall through to fetch
     }
+
+    // 2. Deduplicate concurrent downloads for the same URL
+    let downloadPromise = inFlightImages.get(urlStr);
+    if (!downloadPromise) {
+      downloadPromise = (async () => {
+        try {
+          const upstream = await fetch(urlStr, {
+            headers: { 'User-Agent': 'Lumaire/1.0' },
+          });
+          const ct = (upstream.headers.get('content-type') || '').split(';')[0].trim();
+          if (!upstream.ok || !ct.startsWith('image/')) return null;
+          const arrBuf = await upstream.arrayBuffer();
+          const buf = Buffer.from(arrBuf);
+          if (buf.length === 0 || buf.length > 10 * 1024 * 1024) return null;
+          // Persist atomically to disk so restarts never re-download this poster/still
+          try {
+            const tmp = `${dataPath}.tmp.${process.pid}.${Date.now()}`;
+            fs.writeFileSync(tmp, buf);
+            fs.renameSync(tmp, dataPath);
+            fs.writeFileSync(metaPath, ct, 'utf8');
+          } catch {
+            // ignore cache write failure
+          }
+          return { buf, contentType: ct };
+        } catch {
+          return null;
+        } finally {
+          inFlightImages.delete(urlStr);
+        }
+      })();
+      inFlightImages.set(urlStr, downloadPromise);
+    }
+
+    const result = await downloadPromise;
+    if (!result) {
+      if (!res.headersSent) res.status(404).end();
+      return;
+    }
+
+    res.setHeader('Content-Type', result.contentType);
+    res.setHeader('Cache-Control', 'public, max-age=2592000, immutable');
+    res.setHeader('X-Lumaire-Cache', 'MISS');
+    res.send(result.buf);
   });
 
   // ===== Watch Together Rooms REST API =====
