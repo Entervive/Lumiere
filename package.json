@@ -8,6 +8,8 @@
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build",
+    "build:deploy": "npm run build && node scripts/build-server.mjs",
+    "deploy": "bash scripts/deploy.sh --working-tree",
     "start": "node server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",

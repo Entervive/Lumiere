@@ -67,6 +67,35 @@ A sleek, OLED-dark personal cloud cinema that turns your **Google Drive** folder
 
 ---
 
+## Deployment to MyDevil
+
+Production is hosted at https://lumaire.entervive.pl using MyDevil's Node.js
+application and Passenger. The deployment builds the frontend and server locally,
+uploads them over SSH, installs the locked production dependencies on the host,
+and restarts the domain.
+
+To enable deployment after each commit on `main` in a checkout:
+
+```bash
+npm install
+git config core.hooksPath .githooks
+```
+
+The hook requires an SSH key authorized on the hosting account. By default it
+uses `~/.ssh/lumaire_deploy`; set `LUMAIRE_SSH_KEY` to use another key.
+The key stays outside the repository. The hook deploys the committed snapshot,
+so uncommitted changes are excluded. A failed deployment does not undo the
+commit. Retry the committed version with:
+
+```bash
+bash scripts/deploy.sh
+```
+
+`npm run deploy` explicitly publishes the current working tree, including
+uncommitted source changes. The host needs Node.js 22, npm, rsync, and the
+`devil` CLI. The deployment preserves the live `.env`, `.cache`, and `tmp`
+directories. Firebase must authorize `lumaire.entervive.pl` for Google sign-in.
+
 ## Project Structure
 
 ```text

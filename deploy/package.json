@@ -1,0 +1,11 @@
+{
+  "name": "lumaire-production",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "dependencies": {
+    "dotenv": "^17.2.3",
+    "express": "^4.21.2",
+    "ws": "^8.23.4"
+  }
+}
