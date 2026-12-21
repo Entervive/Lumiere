@@ -386,11 +386,17 @@ export function parseMediaFile(file: MediaFile): ParsedMeta {
     };
   }
 
-  // Pattern 3: Inside a Season folder (e.g. "My Show / Season 01 / 02 - Pilot.mp4" or "My Show Season 1 / 02 - Pilot.mp4")
+  // Pattern 3: Inside a Season folder (e.g. "My Show / Season 01 / 02 - Pilot.mp4", "02. Pilot.mkv", "102 Pilot.mkv", "Ep 02 Pilot.mkv")
   if (pathInfo.seasonNumber !== undefined && pathInfo.seriesTitle) {
-    const epNumMatch = withoutExt.match(/^(?:ep(?:isode)?[\s._-]*)?0*(\d{1,3})[\s._-]+(.*)$/i);
+    const epNumMatch =
+      withoutExt.match(/^(?:ep(?:isode)?[\s._-]*)?0*(\d{1,3})(?:[\s._\-–—]+)(.*)$/i) ||
+      withoutExt.match(/^(?:.*?[\s._-]+)(?:ep(?:isode)?[\s._-]*)0*(\d{1,3})(?:[\s._\-–—]+)(.*)$/i);
     if (epNumMatch) {
-      const episodeNumber = Number(epNumMatch[1]);
+      let episodeNumber = Number(epNumMatch[1]);
+      // Handle 3-digit season+episode numbering like "101" inside Season 1
+      if (episodeNumber >= 100 && Math.floor(episodeNumber / 100) === pathInfo.seasonNumber) {
+        episodeNumber = episodeNumber % 100;
+      }
       const epTitleRaw = stripNoise(epNumMatch[2]);
       return {
         cleanTitle: epTitleRaw.length >= 2 ? titleCase(epTitleRaw) : `Episode ${episodeNumber}`,
@@ -405,29 +411,38 @@ export function parseMediaFile(file: MediaFile): ParsedMeta {
       };
     }
 
-    // No episode number inside a Season folder — treat as a series extra instead of a Movie
+    // No explicit episode number, yet NOT inside an Extras folder and doesn't look like an extra:
+    // keep it as an episode inside the series so a show never disappears!
+    const fallbackTitle = stripNoise(withoutExt) || cleanSeparators(withoutExt) || file.name;
     return {
-      cleanTitle: titleCase(stripNoise(withoutExt) || cleanSeparators(withoutExt) || file.name),
+      cleanTitle: titleCase(fallbackTitle),
       year: pathInfo.year,
       resolution,
       tags,
-      isEpisode: false,
-      isExtra: true,
+      isEpisode: true,
       seriesTitle: pathInfo.seriesTitle,
       seasonNumber: pathInfo.seasonNumber,
+      episodeNumber: 0, // assigned sequentially in buildLibraryItems
+      episodeTitle: titleCase(fallbackTitle),
     };
   }
 
-  // Pattern 4: Any unnumbered file living inside a TV/Seriale tree — treat as series extra rather than a Movie
+  // Pattern 4: Any unnumbered non-extra file living inside a TV/Seriale tree — keep it grouped in the series (never drop it and never count it as a Movie!)
   if (pathInfo.inTvTree && pathInfo.seriesTitle) {
+    const epNumMatch = withoutExt.match(/^(?:ep(?:isode)?[\s._-]*)?0*(\d{1,3})[\s._\-–—]+(.*)$/i);
+    const cleanedEpTitle = epNumMatch
+      ? stripNoise(epNumMatch[2]) || `Episode ${Number(epNumMatch[1])}`
+      : stripNoise(withoutExt) || cleanSeparators(withoutExt) || file.name;
     return {
-      cleanTitle: titleCase(stripNoise(withoutExt) || cleanSeparators(withoutExt) || file.name),
+      cleanTitle: titleCase(cleanedEpTitle),
       year: pathInfo.year,
       resolution,
       tags,
-      isEpisode: false,
-      isExtra: true,
+      isEpisode: true,
       seriesTitle: pathInfo.seriesTitle,
+      seasonNumber: 1,
+      episodeNumber: epNumMatch ? Number(epNumMatch[1]) : 0,
+      episodeTitle: titleCase(cleanedEpTitle),
     };
   }
 
@@ -715,10 +730,21 @@ export function buildLibraryItems(
 
     const seasons: LibrarySeason[] = Array.from(seasonMap.entries())
       .sort((a, b) => a[0] - b[0])
-      .map(([seasonNumber, eps]) => ({
-        seasonNumber,
-        episodes: eps.sort((a, b) => a.episodeNumber - b.episodeNumber),
-      }));
+      .map(([seasonNumber, eps]) => {
+        const sorted = eps.sort((a, b) => {
+          if (a.episodeNumber > 0 && b.episodeNumber > 0 && a.episodeNumber !== b.episodeNumber) {
+            return a.episodeNumber - b.episodeNumber;
+          }
+          if (a.episodeNumber > 0 && b.episodeNumber === 0) return -1;
+          if (b.episodeNumber > 0 && a.episodeNumber === 0) return 1;
+          return a.file.name.localeCompare(b.file.name, undefined, { numeric: true });
+        });
+        // Fill sequential episode numbers for any unnumbered episodes (episodeNumber === 0)
+        const normalized = sorted.map((ep, idx) =>
+          ep.episodeNumber > 0 ? ep : { ...ep, episodeNumber: idx + 1 }
+        );
+        return { seasonNumber, episodes: normalized };
+      });
 
     const itemId = `series:${slug}`;
     const override = userMetaMap[itemId];

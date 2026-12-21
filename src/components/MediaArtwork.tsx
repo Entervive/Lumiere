@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Film } from 'lucide-react';
 
 interface MediaArtworkProps {
@@ -33,7 +33,7 @@ function hashTitle(text: string): number {
 export function MediaArtwork({
   sessionId,
   fileId,
-  hasThumbnail,
+  hasThumbnail: _hasThumbnail,
   title,
   year,
   externalUrl,
@@ -41,7 +41,8 @@ export function MediaArtwork({
   variant = 'card',
   onColorExtracted,
 }: MediaArtworkProps) {
-  const [loaded, setLoaded] = useState(false);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const [loadedSrc, setLoadedSrc] = useState<string | null>(null);
   const [attemptIndex, setAttemptIndex] = useState(0);
 
   // Candidate cascade: official poster/backdrop -> Drive thumbnail/ffmpeg frame
@@ -56,9 +57,10 @@ export function MediaArtwork({
   }, [externalUrl, sessionId, fileId]);
 
   const activeSrc = candidates[attemptIndex] || null;
+  const loaded = Boolean(activeSrc && loadedSrc === activeSrc);
 
+  // Reset attempt index only when the underlying media source identity changes
   useEffect(() => {
-    setLoaded(false);
     setAttemptIndex(0);
   }, [externalUrl, sessionId, fileId]);
 
@@ -67,44 +69,59 @@ export function MediaArtwork({
     return FALLBACK_PALETTES[idx];
   }, [title, fileId]);
 
-  const handleLoad = (e: React.SyntheticEvent<HTMLImageElement>) => {
-    setLoaded(true);
-    if (!onColorExtracted) return;
-    try {
-      const img = e.currentTarget;
-      const canvas = document.createElement('canvas');
-      canvas.width = 24;
-      canvas.height = 14;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-      ctx.drawImage(img, 0, 0, 24, 14);
-      const { data } = ctx.getImageData(0, 0, 24, 14);
-      let r = 0;
-      let g = 0;
-      let b = 0;
-      let count = 0;
-      for (let i = 0; i < data.length; i += 4) {
-        const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-        if (lum > 24 && lum < 225) {
-          r += data[i];
-          g += data[i + 1];
-          b += data[i + 2];
-          count += 1;
+  const extractColor = useCallback(
+    (img: HTMLImageElement) => {
+      if (!onColorExtracted) return;
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = 24;
+        canvas.height = 14;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        ctx.drawImage(img, 0, 0, 24, 14);
+        const { data } = ctx.getImageData(0, 0, 24, 14);
+        let r = 0;
+        let g = 0;
+        let b = 0;
+        let count = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+          if (lum > 24 && lum < 225) {
+            r += data[i];
+            g += data[i + 1];
+            b += data[i + 2];
+            count += 1;
+          }
         }
+        if (count > 0) {
+          onColorExtracted(
+            `${Math.round(r / count)}, ${Math.round(g / count)}, ${Math.round(b / count)}`
+          );
+        }
+      } catch {
+        // Ignore extraction failures
       }
-      if (count > 0) {
-        onColorExtracted(
-          `${Math.round(r / count)}, ${Math.round(g / count)}, ${Math.round(b / count)}`
-        );
-      }
-    } catch {
-      // Ignore extraction failures
+    },
+    [onColorExtracted]
+  );
+
+  // Handle images that are already cached/decoded synchronously before React attaches onLoad
+  useEffect(() => {
+    if (!activeSrc) return;
+    const img = imgRef.current;
+    if (img && img.complete && img.naturalWidth > 0) {
+      setLoadedSrc(activeSrc);
+      extractColor(img);
     }
+  }, [activeSrc, extractColor]);
+
+  const handleLoad = (e: React.SyntheticEvent<HTMLImageElement>) => {
+    if (activeSrc) setLoadedSrc(activeSrc);
+    extractColor(e.currentTarget);
   };
 
   const handleError = () => {
     if (attemptIndex + 1 < candidates.length) {
-      setLoaded(false);
       setAttemptIndex((i) => i + 1);
     } else {
       setAttemptIndex(candidates.length);
@@ -124,10 +141,11 @@ export function MediaArtwork({
         <>
           {!loaded && <div className="absolute inset-0 lumaire-skeleton" aria-hidden="true" />}
           <img
+            ref={imgRef}
             key={activeSrc}
             src={activeSrc}
             alt={title}
-            loading={variant === 'hero' ? 'eager' : 'lazy'}
+            loading={variant === 'hero' || variant === 'poster' ? 'eager' : 'lazy'}
             referrerPolicy="no-referrer"
             onLoad={handleLoad}
             onError={handleError}
