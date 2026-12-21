@@ -1,7 +1,9 @@
 {
-  "name": "react-example",
+  "name": "lumaire",
+  "description": "Personal OLED-dark cloud cinema library for Google Drive with automatic posters, smart movie/series grouping, compatibility transcoding, and Watch Together rooms.",
+  "license": "MIT",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",

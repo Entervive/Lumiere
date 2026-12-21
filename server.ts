@@ -736,6 +736,48 @@ async function startServer() {
     // ignore if read-only fs
   }
 
+  const resolveConfinedPath = (baseDir: string, fileName: string): string | null => {
+    const resolvedBase = path.resolve(baseDir);
+    const candidate = path.resolve(resolvedBase, fileName);
+    return candidate.startsWith(resolvedBase + path.sep) ? candidate : null;
+  };
+
+  let lastPruneMs = 0;
+  const pruneCacheDir = (dir: string, maxFiles: number, maxBytes: number) => {
+    const now = Date.now();
+    if (now - lastPruneMs < 5 * 60 * 1000) return;
+    lastPruneMs = now;
+    try {
+      const entries = fs
+        .readdirSync(dir)
+        .filter((name) => !name.includes('.tmp.'))
+        .map((name) => {
+          const full = resolveConfinedPath(dir, name);
+          if (!full) return null;
+          const st = fs.statSync(full);
+          if (!st.isFile()) return null;
+          return { full, size: st.size, mtimeMs: st.mtimeMs };
+        })
+        .filter((e): e is { full: string; size: number; mtimeMs: number } => Boolean(e))
+        .sort((a, b) => a.mtimeMs - b.mtimeMs);
+
+      let totalBytes = entries.reduce((sum, e) => sum + e.size, 0);
+      let count = entries.length;
+      for (const e of entries) {
+        if (count <= maxFiles && totalBytes <= maxBytes) break;
+        try {
+          fs.unlinkSync(e.full);
+          totalBytes -= e.size;
+          count -= 1;
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // ignore
+    }
+  };
+
   const hashCacheKey = (key: string) =>
     crypto.createHash('sha256').update(key).digest('hex');
 
@@ -959,20 +1001,22 @@ async function startServer() {
         return;
       }
 
-      const diskFramePath = path.join(FRAME_CACHE_DIR, `${fileId}.jpg`);
-      try {
-        if (fs.existsSync(diskFramePath)) {
-          const buf = fs.readFileSync(diskFramePath);
-          if (buf.length > 2600) {
-            frameCache.set(fileId, { buf, cachedAt: now });
-            res.setHeader('Content-Type', 'image/jpeg');
-            res.setHeader('Cache-Control', 'private, max-age=86400');
-            res.send(buf);
-            return;
+      const diskFramePath = resolveConfinedPath(FRAME_CACHE_DIR, `${fileId}.jpg`);
+      if (diskFramePath) {
+        try {
+          if (fs.existsSync(diskFramePath)) {
+            const buf = fs.readFileSync(diskFramePath);
+            if (buf.length > 2600) {
+              frameCache.set(fileId, { buf, cachedAt: now });
+              res.setHeader('Content-Type', 'image/jpeg');
+              res.setHeader('Cache-Control', 'private, max-age=86400');
+              res.send(buf);
+              return;
+            }
           }
+        } catch {
+          // continue to extract
         }
-      } catch {
-        // continue to extract
       }
 
       const buf = await extractVideoFrameJpeg(session.accessToken, fileId);
@@ -982,10 +1026,13 @@ async function startServer() {
           if (oldest) frameCache.delete(oldest);
         }
         frameCache.set(fileId, { buf, cachedAt: now });
-        try {
-          fs.writeFileSync(diskFramePath, buf);
-        } catch {
-          // ignore
+        if (diskFramePath) {
+          try {
+            fs.writeFileSync(diskFramePath, buf);
+            pruneCacheDir(FRAME_CACHE_DIR, 200, 60 * 1024 * 1024);
+          } catch {
+            // ignore
+          }
         }
         res.setHeader('Content-Type', 'image/jpeg');
         res.setHeader('Cache-Control', 'private, max-age=86400');
@@ -1414,8 +1461,12 @@ async function startServer() {
 
     const urlStr = parsed.toString();
     const key = hashCacheKey(urlStr);
-    const dataPath = path.join(POSTER_CACHE_DIR, key);
-    const metaPath = `${dataPath}.ct`;
+    const dataPath = resolveConfinedPath(POSTER_CACHE_DIR, key);
+    const metaPath = resolveConfinedPath(POSTER_CACHE_DIR, `${key}.ct`);
+    if (!dataPath || !metaPath) {
+      res.status(400).end();
+      return;
+    }
 
     // 1. Serve instantly from persistent disk cache
     try {
@@ -1453,6 +1504,7 @@ async function startServer() {
             fs.writeFileSync(tmp, buf);
             fs.renameSync(tmp, dataPath);
             fs.writeFileSync(metaPath, ct, 'utf8');
+            pruneCacheDir(POSTER_CACHE_DIR, 1200, 250 * 1024 * 1024);
           } catch {
             // ignore cache write failure
           }
