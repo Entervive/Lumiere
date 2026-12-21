@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   Check,
+  Download,
   ExternalLink,
   FolderPlus,
+  Loader2,
   Pencil,
   Play,
   RotateCcw,
+  Search,
   Users,
   X,
 } from 'lucide-react';
@@ -14,6 +17,7 @@ import {
   COMPLEXITY_OPTIONS,
   Collection,
   Dimensions,
+  ImdbSearchCandidate,
   ItemUserMeta,
   LibraryEpisode,
   LibraryItem,
@@ -29,6 +33,12 @@ import {
   getProgressRatio,
   getSimilarItems,
 } from '../services/parser';
+import {
+  extractImdbId,
+  getPosterDownloadUrl,
+  lookupArtworkMetadata,
+  searchImdbTitles,
+} from '../services/metadata';
 import { MediaArtwork } from './MediaArtwork';
 import { MediaCard } from './MediaCard';
 
@@ -44,6 +54,7 @@ interface DetailModalProps {
   onHostWatchTogether?: (item: LibraryItem, file: MediaFile, episode?: LibraryEpisode) => void;
   onToggleWatched: (fileId: string, durationSec: number, completed: boolean) => void;
   onSaveUserMeta: (itemId: string, meta: ItemUserMeta) => void;
+  onSaveArtwork?: (itemId: string, artwork: ArtworkMetadata) => void;
   onToggleItemInCollection: (collectionId: string, itemId: string) => void;
   onOpenOtherItem: (item: LibraryItem) => void;
 }
@@ -60,6 +71,7 @@ export function DetailModal({
   onHostWatchTogether,
   onToggleWatched,
   onSaveUserMeta,
+  onSaveArtwork,
   onToggleItemInCollection,
   onOpenOtherItem,
 }: DetailModalProps) {
@@ -68,6 +80,14 @@ export function DetailModal({
     item.kind === 'series' ? item.seasons[0]?.seasonNumber ?? 1 : 1
   );
   const [isEditing, setIsEditing] = useState(false);
+  const [showImdbMatcher, setShowImdbMatcher] = useState(false);
+  const [imdbQuery, setImdbQuery] = useState(item.title);
+  const [imdbResults, setImdbResults] = useState<ImdbSearchCandidate[]>([]);
+  const [imdbSearching, setImdbSearching] = useState(false);
+  const [imdbApplyingId, setImdbApplyingId] = useState<string | null>(null);
+  const [imdbSearchedOnce, setImdbSearchedOnce] = useState(false);
+  const [imdbUpdateText, setImdbUpdateText] = useState(true);
+  const [imdbError, setImdbError] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState(item.title);
   const [draftYear, setDraftYear] = useState(item.year ? String(item.year) : '');
   const [draftOverview, setDraftOverview] = useState(item.overview);
@@ -83,8 +103,13 @@ export function DetailModal({
     setDraftDirector(item.directorNote);
     setDraftGenres(item.genres.join(', '));
     setIsEditing(false);
+    setShowImdbMatcher(false);
+    setImdbQuery(item.title);
+    setImdbResults([]);
+    setImdbSearchedOnce(false);
+    setImdbError(null);
     setShowCollectionsMenu(false);
-  }, [item]);
+  }, [item.id]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -160,6 +185,80 @@ export function DetailModal({
   const itemArtwork = artworkMap[item.id];
   const displayOverview = item.overview || itemArtwork?.overview || '';
   const displayGenres = item.genres.length > 0 ? item.genres : itemArtwork?.genres || [];
+  const posterDownloadUrl = itemArtwork?.posterUrl
+    ? getPosterDownloadUrl(itemArtwork.posterUrl, item.title)
+    : null;
+
+  const runImdbSearch = async (raw: string) => {
+    const q = raw.trim();
+    if (q.length < 2) return;
+    setImdbSearching(true);
+    setImdbError(null);
+    setImdbSearchedOnce(true);
+    try {
+      const directId = extractImdbId(q);
+      const list = await searchImdbTitles(directId || q, item.kind);
+      setImdbResults(list);
+    } catch {
+      setImdbError('Could not reach IMDb right now. Please try again.');
+    } finally {
+      setImdbSearching(false);
+    }
+  };
+
+  const handleOpenImdbMatcher = () => {
+    const next = !showImdbMatcher;
+    setShowImdbMatcher(next);
+    if (next) {
+      setIsEditing(false);
+      if (!imdbSearchedOnce && imdbQuery.trim().length >= 2) {
+        void runImdbSearch(imdbQuery);
+      }
+    }
+  };
+
+  const handleApplyImdbCandidate = async (candidate: ImdbSearchCandidate) => {
+    setImdbApplyingId(candidate.imdbId);
+    setImdbError(null);
+    try {
+      const enriched = await lookupArtworkMetadata(
+        candidate.title,
+        item.kind,
+        candidate.year,
+        { imdbId: candidate.imdbId, manualMatch: true }
+      );
+      const finalArtwork: ArtworkMetadata = {
+        ...enriched,
+        imdbId: enriched.imdbId || candidate.imdbId,
+        matchedTitle: enriched.matchedTitle || candidate.title,
+        posterUrl: enriched.posterUrl || candidate.posterUrl,
+        backdropUrl: enriched.backdropUrl || candidate.backdropUrl || candidate.posterUrl,
+        cast: enriched.cast || candidate.cast,
+        year: enriched.year || candidate.year,
+        manualMatch: true,
+        found: true,
+        fetchedAt: Date.now(),
+      };
+      onSaveArtwork?.(item.id, finalArtwork);
+      if (imdbUpdateText) {
+        onSaveUserMeta(item.id, {
+          title: candidate.title || item.title,
+          year: candidate.year ?? item.year,
+          overview: enriched.overview || item.overview,
+          directorNote: item.directorNote,
+          genres:
+            enriched.genres && enriched.genres.length > 0 ? enriched.genres : item.genres,
+          dimensions: item.dimensions,
+          manuallyTagged: !item.inferredDimensions,
+        });
+      }
+      setShowImdbMatcher(false);
+    } catch {
+      setImdbError('Failed to download metadata for that title. Please try again.');
+    } finally {
+      setImdbApplyingId(null);
+    }
+  };
 
   return (
     <div
@@ -337,25 +436,189 @@ export function DetailModal({
 
             <button
               type="button"
-              onClick={() => setIsEditing((v) => !v)}
+              onClick={handleOpenImdbMatcher}
+              className={`inline-flex items-center gap-2 px-4 py-3 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
+                showImdbMatcher
+                  ? 'bg-[#f2a93b]/18 text-[#f2a93b] border border-[#f2a93b]/40'
+                  : 'bg-white/6 hover:bg-white/12 text-[#b4b7bf] hover:text-[#f5f5f7]'
+              }`}
+            >
+              <Search className="w-3.5 h-3.5" aria-hidden="true" />
+              Match from IMDb
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setShowImdbMatcher(false);
+                if (!isEditing) {
+                  setDraftTitle(item.title);
+                  setDraftYear(item.year ? String(item.year) : '');
+                  setDraftOverview(item.overview || itemArtwork?.overview || '');
+                  setDraftDirector(item.directorNote);
+                  setDraftGenres(
+                    (item.genres.length > 0 ? item.genres : itemArtwork?.genres || []).join(', ')
+                  );
+                }
+                setIsEditing((v) => !v);
+              }}
               className="inline-flex items-center gap-2 px-4 py-3 rounded-lg bg-white/6 hover:bg-white/12 text-sm text-[#b4b7bf] hover:text-[#f5f5f7] transition-colors cursor-pointer"
             >
               <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
               Edit details
             </button>
 
-            {primaryFile.webViewLink && (
-              <a
-                href={primaryFile.webViewLink}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="ml-auto inline-flex items-center gap-1.5 text-xs text-[#9ca3af] hover:text-[#f2a93b] transition-colors"
-              >
-                <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-                Open in Drive
-              </a>
-            )}
+            <div className="ml-auto flex items-center gap-4">
+              {posterDownloadUrl && (
+                <a
+                  href={posterDownloadUrl}
+                  download
+                  className="inline-flex items-center gap-1.5 text-xs text-[#9ca3af] hover:text-[#f2a93b] transition-colors"
+                >
+                  <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                  Download poster
+                </a>
+              )}
+              {itemArtwork?.imdbId && (
+                <a
+                  href={`https://www.imdb.com/title/${itemArtwork.imdbId}/`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 text-xs text-[#9ca3af] hover:text-[#f2a93b] transition-colors"
+                >
+                  IMDb
+                </a>
+              )}
+              {primaryFile.webViewLink && (
+                <a
+                  href={primaryFile.webViewLink}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 text-xs text-[#9ca3af] hover:text-[#f2a93b] transition-colors"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                  Drive
+                </a>
+              )}
+            </div>
           </div>
+
+          {/* Interactive IMDb Match & Download Panel */}
+          {showImdbMatcher && (
+            <div className="p-5 rounded-xl bg-[#111114] border border-white/10 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-display text-sm font-semibold text-[#f5f5f7]">
+                    Match & download poster from IMDb
+                  </h3>
+                  <p className="text-xs text-[#9ca3af] mt-0.5">
+                    Search by title or paste an IMDb ID / link (e.g. tt0244365).
+                  </p>
+                </div>
+                <label className="inline-flex items-center gap-2 text-xs text-[#b4b7bf] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={imdbUpdateText}
+                    onChange={(e) => setImdbUpdateText(e.target.checked)}
+                    className="accent-[#f2a93b]"
+                  />
+                  Update title, year & synopsis
+                </label>
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void runImdbSearch(imdbQuery);
+                }}
+                className="flex gap-2"
+              >
+                <input
+                  type="text"
+                  value={imdbQuery}
+                  onChange={(e) => setImdbQuery(e.target.value)}
+                  placeholder="Title or IMDb URL / tt-ID…"
+                  className="flex-1 px-3.5 py-2 rounded-lg bg-[#050505] border border-white/12 text-sm text-[#f5f5f7] placeholder:text-[#71717a] focus:border-[#f2a93b] focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={imdbSearching || imdbQuery.trim().length < 2}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#f2a93b] hover:bg-[#f5b95b] text-[#050505] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {imdbSearching ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Search className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                  Search IMDb
+                </button>
+              </form>
+
+              {imdbError && <p className="text-xs text-rose-300">{imdbError}</p>}
+
+              {imdbSearching ? (
+                <p className="text-xs text-[#9ca3af] py-3">Searching IMDb…</p>
+              ) : imdbSearchedOnce && imdbResults.length === 0 ? (
+                <p className="text-xs text-[#9ca3af] py-3">
+                  No matches found. Try a shorter title or paste the exact IMDb link.
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[340px] overflow-y-auto pr-1">
+                  {imdbResults.map((cand) => {
+                    const isApplying = imdbApplyingId === cand.imdbId;
+                    const isCurrent = itemArtwork?.imdbId === cand.imdbId;
+                    return (
+                      <button
+                        key={cand.imdbId}
+                        type="button"
+                        disabled={Boolean(imdbApplyingId)}
+                        onClick={() => void handleApplyImdbCandidate(cand)}
+                        className={`flex items-center gap-3 p-2.5 rounded-lg border text-left transition-colors cursor-pointer disabled:opacity-60 ${
+                          isCurrent
+                            ? 'bg-[#f2a93b]/12 border-[#f2a93b]/50'
+                            : 'bg-[#08080a] border-white/8 hover:border-white/25 hover:bg-white/[0.04]'
+                        }`}
+                      >
+                        <div className="w-11 h-16 rounded overflow-hidden bg-[#18181d] shrink-0">
+                          {cand.posterUrl ? (
+                            <img
+                              src={cand.posterUrl}
+                              alt={cand.title}
+                              className="w-full h-full object-cover object-top"
+                            />
+                          ) : (
+                            <div className="w-full h-full flex items-center justify-center text-[10px] text-[#71717a]">
+                              —
+                            </div>
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <p className="text-sm font-medium text-[#f5f5f7] truncate">
+                            {cand.title}
+                          </p>
+                          <p className="text-[11px] text-[#9ca3af] tabular-nums truncate">
+                            {[cand.yearLabel, cand.kindLabel, cand.imdbId]
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </p>
+                          {cand.cast && (
+                            <p className="text-[11px] text-[#71717a] truncate mt-0.5">
+                              {cand.cast}
+                            </p>
+                          )}
+                        </div>
+                        {isApplying ? (
+                          <Loader2 className="w-4 h-4 text-[#f2a93b] animate-spin shrink-0" aria-hidden="true" />
+                        ) : isCurrent ? (
+                          <Check className="w-4 h-4 text-[#f2a93b] shrink-0" aria-hidden="true" />
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Editable metadata form */}
           {isEditing ? (
@@ -594,6 +857,11 @@ export function DetailModal({
                   const epProg = progressMap[ep.id];
                   const epRatio = getProgressRatio(epProg);
                   const epDone = Boolean(epProg?.completed);
+                  const epKey = `S${String(ep.seasonNumber).padStart(2, '0')}E${String(
+                    ep.episodeNumber
+                  ).padStart(2, '0')}`;
+                  const epMeta = itemArtwork?.episodes?.[epKey];
+                  const epDisplayTitle = epMeta?.title || ep.title;
 
                   return (
                     <div
@@ -609,7 +877,11 @@ export function DetailModal({
                           sessionId={sessionId}
                           fileId={ep.file.id}
                           hasThumbnail={ep.file.hasThumbnail}
-                          title={ep.title}
+                          title={epDisplayTitle}
+                          externalUrl={
+                            epMeta?.imageUrl ||
+                            (!ep.file.hasThumbnail ? itemArtwork?.backdropUrl : undefined)
+                          }
                           variant="compact"
                           className="w-full h-full"
                         />
@@ -647,8 +919,13 @@ export function DetailModal({
                           )}
                         </div>
                         <p className="text-sm sm:text-base font-medium text-[#f5f5f7] truncate mt-0.5 group-hover/ep:text-[#f2a93b] transition-colors">
-                          {ep.title}
+                          {epDisplayTitle}
                         </p>
+                        {epMeta?.summary && (
+                          <p className="text-xs text-[#9ca3af] line-clamp-1 mt-0.5">
+                            {epMeta.summary}
+                          </p>
+                        )}
                       </button>
 
                       <button

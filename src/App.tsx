@@ -346,7 +346,16 @@ export default function App() {
       if (artworkInFlightRef.current.has(item.id)) return false;
       const existing = artworkMapRef.current[item.id];
       if (!existing) return true;
+      // Never overwrite a manual IMDb selection automatically
+      if (existing.manualMatch) return false;
       const age = now - existing.fetchedAt;
+      // Backfill episode stills & IMDb IDs for cached entries created before this upgrade
+      if (item.kind === 'series' && !existing.episodes && existing.found && age > 30 * 1000) {
+        return true;
+      }
+      if (!existing.imdbId && existing.found && age > 60 * 1000) {
+        return true;
+      }
       if (existing.found && existing.posterUrl) return age > REFRESH_FOUND_MS;
       return age > RETRY_MISS_MS;
     });
@@ -506,6 +515,23 @@ export default function App() {
         return next;
       });
       showToast('Details updated locally.', 'success');
+    },
+    [showToast]
+  );
+
+  const handleSaveArtwork = useCallback(
+    (itemId: string, artwork: ArtworkMetadata) => {
+      setArtworkMap((prev) => {
+        const next = { ...prev, [itemId]: artwork };
+        storage.saveArtworkMap(next);
+        return next;
+      });
+      showToast(
+        artwork.matchedTitle
+          ? `Matched poster from IMDb: ${artwork.matchedTitle}.`
+          : 'Poster updated from IMDb.',
+        'success'
+      );
     },
     [showToast]
   );
@@ -1218,6 +1244,7 @@ export default function App() {
           onHostWatchTogether={(item, file, ep) => void handleHostWatchTogether(item, file, ep)}
           onToggleWatched={handleToggleWatched}
           onSaveUserMeta={handleSaveUserMeta}
+          onSaveArtwork={handleSaveArtwork}
           onToggleItemInCollection={handleToggleItemInCollection}
           onOpenOtherItem={(other) => setSelectedItemId(other.id)}
         />

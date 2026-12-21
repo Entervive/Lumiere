@@ -70,15 +70,37 @@ export interface ItemUserMeta {
   manuallyTagged?: boolean;
 }
 
+export interface EpisodeArtwork {
+  title?: string;
+  imageUrl?: string;
+  summary?: string;
+}
+
 export interface ArtworkMetadata {
+  imdbId?: string;
+  matchedTitle?: string;
   posterUrl?: string;
   backdropUrl?: string;
   overview?: string;
   cast?: string;
   genres?: string[];
   year?: number;
+  episodes?: Record<string, EpisodeArtwork>;
+  manualMatch?: boolean;
   found: boolean;
   fetchedAt: number;
+}
+
+export interface ImdbSearchCandidate {
+  imdbId: string;
+  title: string;
+  year?: number;
+  yearLabel?: string;
+  kind: 'movie' | 'series';
+  kindLabel: string;
+  cast?: string;
+  posterUrl?: string;
+  backdropUrl?: string;
 }
 
 export interface Collection {

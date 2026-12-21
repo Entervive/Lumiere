@@ -732,56 +732,71 @@ async function startServer() {
     const nonce = createInternalGrant(accessToken, fileId);
     const inputUrl = `http://127.0.0.1:${PORT}/api/drive/internal/${nonce}`;
     return new Promise((resolve) => {
-      const proc = spawn(
-        'ffmpeg',
-        [
-          '-hide_banner',
-          '-loglevel',
-          'error',
-          '-ss',
-          '15',
-          '-i',
-          inputUrl,
-          '-frames:v',
-          '1',
-          '-vf',
-          'scale=640:-2',
-          '-f',
-          'image2',
-          '-c:v',
-          'mjpeg',
-          '-q:v',
-          '4',
-          'pipe:1',
-        ],
-        { stdio: ['ignore', 'pipe', 'ignore'] }
-      );
-      const chunks: Buffer[] = [];
-      let size = 0;
-      const timer = setTimeout(() => {
-        proc.kill('SIGKILL');
-        internalGrants.delete(nonce);
-        resolve(null);
-      }, 9000);
+      const trySeek = (seekSec: number): Promise<Buffer | null> =>
+        new Promise((resolve) => {
+          const proc = spawn(
+            'ffmpeg',
+            [
+              '-hide_banner',
+              '-loglevel',
+              'error',
+              '-ss',
+              String(seekSec),
+              '-i',
+              inputUrl,
+              '-frames:v',
+              '1',
+              '-vf',
+              'scale=640:-2',
+              '-f',
+              'image2',
+              '-c:v',
+              'mjpeg',
+              '-q:v',
+              '4',
+              'pipe:1',
+            ],
+            { stdio: ['ignore', 'pipe', 'ignore'] }
+          );
+          const chunks: Buffer[] = [];
+          let size = 0;
+          const timer = setTimeout(() => {
+            proc.kill('SIGKILL');
+            resolve(null);
+          }, 7500);
 
-      proc.stdout.on('data', (chunk: Buffer) => {
-        size += chunk.length;
-        if (size < 2 * 1024 * 1024) chunks.push(chunk);
-      });
-      proc.on('error', () => {
-        clearTimeout(timer);
-        internalGrants.delete(nonce);
-        resolve(null);
-      });
-      proc.on('close', (code) => {
-        clearTimeout(timer);
-        internalGrants.delete(nonce);
-        if (code === 0 && chunks.length > 0) {
-          resolve(Buffer.concat(chunks));
-        } else {
-          resolve(null);
+          proc.stdout.on('data', (chunk: Buffer) => {
+            size += chunk.length;
+            if (size < 2 * 1024 * 1024) chunks.push(chunk);
+          });
+          proc.on('error', () => {
+            clearTimeout(timer);
+            resolve(null);
+          });
+          proc.on('close', (code) => {
+            clearTimeout(timer);
+            if (code === 0 && chunks.length > 0) {
+              resolve(Buffer.concat(chunks));
+            } else {
+              resolve(null);
+            }
+          });
+        });
+
+      const runAll = async (): Promise<Buffer | null> => {
+        try {
+          for (const sec of [90, 15, 3]) {
+            const buf = await trySeek(sec);
+            // Tiny JPEGs (< ~2.5 KB at 640px wide) are almost always solid black fade-in frames
+            if (buf && buf.length > 2600) return buf;
+          }
+          return null;
+        } finally {
+          internalGrants.delete(nonce);
         }
-      });
+      };
+
+      void runAll().then(resolve);
     });
   }
 
@@ -892,26 +907,133 @@ async function startServer() {
     await serveDriveThumbnail(res, session, sessionId, fileId);
   });
 
-  // ===== Automatic Public Movie/TV Poster & Synopsis Enrichment (No API Key Needed) =====
+  // ===== Automatic & Manual IMDb / TVMaze / Wikipedia Metadata Enrichment =====
+
+  type ImdbSuggestionItem = {
+    id?: string;
+    l?: string;
+    y?: number;
+    yr?: string;
+    q?: string;
+    qid?: string;
+    s?: string;
+    i?: { imageUrl?: string; width?: number; height?: number };
+  };
+
+  const wrapAllowedMetaProxy = (u?: string): string | undefined => {
+    if (!u) return undefined;
+    try {
+      const parsed = new URL(u);
+      if (parsed.protocol === 'https:' && ALLOWED_META_IMG_HOSTS.has(parsed.hostname.toLowerCase())) {
+        return `/api/metadata/image?url=${encodeURIComponent(u)}`;
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  };
+
+  const resizeImdbImage = (rawUrl: string, widthPx: number): string =>
+    rawUrl.replace(/\._V1_.*\.jpg$/i, `._V1_QL80_UX${widthPx}_.jpg`);
+
+  const fetchImdbSuggestions = async (query: string): Promise<ImdbSuggestionItem[]> => {
+    const cleaned = query.trim();
+    if (cleaned.length < 2) return [];
+    const firstChar = cleaned.toLowerCase().replace(/[^a-z0-9]/g, '').charAt(0) || 'x';
+    const url = `https://v3.sg.media-imdb.com/suggestion/${firstChar}/${encodeURIComponent(
+      cleaned.toLowerCase()
+    )}.json`;
+    try {
+      const r = await fetch(url, { headers: { 'User-Agent': 'Lumaire/1.0' } });
+      if (!r.ok) return [];
+      const data = (await r.json()) as { d?: ImdbSuggestionItem[] };
+      return Array.isArray(data.d) ? data.d : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const parseImdbIdFromInput = (raw: string): string | undefined => {
+    const m = raw.trim().match(/\b(tt\d{6,10})\b/i);
+    return m ? m[1].toLowerCase() : undefined;
+  };
+
+  const normalizeForCompare = (text: string): string =>
+    text
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+
+  // Interactive IMDb search endpoint (supports title query or pasted tt-ID / IMDb URL)
+  app.get('/api/metadata/search', async (req: Request, res: Response) => {
+    const rawQuery = sanitizePlainText(req.query.q, 160);
+    const kindParam = req.query.kind === 'series' ? 'series' : req.query.kind === 'movie' ? 'movie' : undefined;
+    if (!rawQuery || rawQuery.length < 2) {
+      res.json({ results: [] });
+      return;
+    }
+
+    const directId = parseImdbIdFromInput(rawQuery);
+    const suggestions = await fetchImdbSuggestions(directId || rawQuery);
+    const validQids = new Set(['movie', 'tvMovie', 'video', 'short', 'tvSeries', 'tvMiniSeries', 'tvSpecial']);
+    const seriesQids = new Set(['tvSeries', 'tvMiniSeries', 'tvSpecial']);
+
+    const seen = new Set<string>();
+    const results = suggestions
+      .filter((c) => {
+        if (!c.id || !/^tt\d+$/i.test(c.id)) return false;
+        if (seen.has(c.id)) return false;
+        if (c.qid && !validQids.has(c.qid)) return false;
+        seen.add(c.id);
+        return true;
+      })
+      .map((c) => {
+        const isSeries = Boolean(c.qid && seriesQids.has(c.qid));
+        const rawImg = c.i?.imageUrl;
+        return {
+          imdbId: c.id!,
+          title: c.l || c.id!,
+          year: c.y,
+          yearLabel: c.yr || (c.y ? String(c.y) : undefined),
+          kind: isSeries ? ('series' as const) : ('movie' as const),
+          kindLabel: c.q || (isSeries ? 'TV series' : 'Movie'),
+          cast: c.s || undefined,
+          posterUrl: rawImg ? wrapAllowedMetaProxy(resizeImdbImage(rawImg, 600)) : undefined,
+          backdropUrl: rawImg ? wrapAllowedMetaProxy(resizeImdbImage(rawImg, 1280)) : undefined,
+          scoreBoost: kindParam && (isSeries ? 'series' : 'movie') === kindParam ? 1 : 0,
+        };
+      })
+      .sort((a, b) => (b.posterUrl ? 2 : 0) + b.scoreBoost - ((a.posterUrl ? 2 : 0) + a.scoreBoost))
+      .slice(0, 12)
+      .map(({ scoreBoost: _scoreBoost, ...rest }) => rest);
+
+    res.json({ results });
+  });
 
   app.get('/api/metadata/lookup', async (req: Request, res: Response) => {
     const titleRaw = sanitizePlainText(req.query.title, 120);
     const kind = req.query.kind === 'series' ? 'series' : 'movie';
     const yearNum = Number(req.query.year);
     const year = Number.isFinite(yearNum) && yearNum >= 1900 && yearNum <= 2035 ? yearNum : undefined;
+    const imdbIdParam = typeof req.query.imdbId === 'string' ? parseImdbIdFromInput(req.query.imdbId) : undefined;
 
-    if (!titleRaw || titleRaw.length < 2) {
-      res.status(400).json({ error: 'Title is required.' });
+    if ((!titleRaw || titleRaw.length < 2) && !imdbIdParam) {
+      res.status(400).json({ error: 'Title or IMDb ID is required.' });
       return;
     }
 
-    const cacheKey = `${kind}:${titleRaw.toLowerCase()}:${year || ''}`;
+    const cacheKey = imdbIdParam
+      ? `imdb:${imdbIdParam}:${kind}`
+      : `${kind}:${titleRaw.toLowerCase()}:${year || ''}`;
     const cached = metadataCache.get(cacheKey);
     if (cached && Date.now() - cached.cachedAt < METADATA_TTL_MS) {
       res.json(cached.data);
       return;
     }
 
+    let imdbId = imdbIdParam;
     let posterUrl: string | undefined;
     let backdropUrl: string | undefined;
     let overview = '';
@@ -919,79 +1041,108 @@ async function startServer() {
     let genres: string[] = [];
     let matchedYear = year;
     let matchedTitle = titleRaw;
+    let episodes: Record<string, { title?: string; imageUrl?: string; summary?: string }> | undefined;
 
-    // 1. IMDb public suggestion endpoint for crisp official movie/TV posters & cast
-    try {
-      const firstChar = titleRaw.toLowerCase().replace(/[^a-z0-9]/g, '').charAt(0) || 'x';
-      const imdbUrl = `https://v3.sg.media-imdb.com/suggestion/${firstChar}/${encodeURIComponent(
-        titleRaw
-      )}.json`;
-      const imdbRes = await fetch(imdbUrl, {
-        headers: { 'User-Agent': 'Lumaire/1.0' },
-      });
-      if (imdbRes.ok) {
-        const imdbData = (await imdbRes.json()) as {
-          d?: Array<{
-            l?: string;
-            y?: number;
-            qid?: string;
-            s?: string;
-            i?: { imageUrl?: string };
-          }>;
-        };
-        const wantedQids =
-          kind === 'series'
-            ? new Set(['tvSeries', 'tvMiniSeries', 'tvSpecial'])
-            : new Set(['movie', 'tvMovie', 'video']);
+    // 1. IMDb public suggestion lookup (supports direct tt-ID or multi-variant title search)
+    const wantedQids =
+      kind === 'series'
+        ? new Set(['tvSeries', 'tvMiniSeries', 'tvSpecial'])
+        : new Set(['movie', 'tvMovie', 'video', 'short']);
 
-        const candidates = (imdbData.d || []).filter((c) => Boolean(c.i?.imageUrl));
-        const normalizedTarget = titleRaw.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-
-        const scored = candidates
-          .map((c) => {
-            let score = 0;
-            if (c.qid && wantedQids.has(c.qid)) score += 6;
-            const cTitle = (c.l || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-            if (cTitle === normalizedTarget) score += 8;
-            else if (cTitle.startsWith(normalizedTarget) || normalizedTarget.startsWith(cTitle)) score += 4;
-            if (year && c.y) {
-              if (c.y === year) score += 10;
-              else if (Math.abs(c.y - year) === 1) score += 4;
-              else score -= 4;
-            }
-            return { c, score };
-          })
-          .sort((a, b) => b.score - a.score);
-
-        const best = scored[0]?.score >= 4 ? scored[0].c : undefined;
-        if (best?.i?.imageUrl) {
-          // Request crisp 600px wide poster and 1280px wide variant
-          const baseImg = best.i.imageUrl;
-          posterUrl = baseImg.replace(/\._V1_.*\.jpg$/i, '._V1_QL80_UX600_.jpg');
-          backdropUrl = baseImg.replace(/\._V1_.*\.jpg$/i, '._V1_QL80_UX1280_.jpg');
-          if (best.s) cast = best.s;
-          if (best.y && !matchedYear) matchedYear = best.y;
-          if (best.l) matchedTitle = best.l;
+    if (imdbIdParam) {
+      const items = await fetchImdbSuggestions(imdbIdParam);
+      const exact = items.find((c) => c.id?.toLowerCase() === imdbIdParam) || items[0];
+      if (exact) {
+        imdbId = exact.id;
+        if (exact.i?.imageUrl) {
+          posterUrl = resizeImdbImage(exact.i.imageUrl, 600);
+          backdropUrl = resizeImdbImage(exact.i.imageUrl, 1280);
         }
+        if (exact.s) cast = exact.s;
+        if (exact.y) matchedYear = exact.y;
+        if (exact.l) matchedTitle = exact.l;
       }
-    } catch {
-      // continue to fallback sources
+    } else {
+      const queryVariants: string[] = [titleRaw];
+      const noPunct = titleRaw.replace(/[:\-–—]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+      if (noPunct !== titleRaw) queryVariants.push(noPunct);
+      if (titleRaw.includes(':')) {
+        const afterColon = titleRaw.split(':').pop()?.trim();
+        if (afterColon && afterColon.length >= 3) queryVariants.push(afterColon);
+      }
+
+      const normalizedTarget = normalizeForCompare(titleRaw);
+      let bestItem: ImdbSuggestionItem | undefined;
+      let bestScore = -1;
+
+      for (const variant of queryVariants.slice(0, 3)) {
+        const candidates = await fetchImdbSuggestions(variant);
+        for (const c of candidates) {
+          if (!c.i?.imageUrl) continue;
+          let score = 0;
+          if (c.qid && wantedQids.has(c.qid)) score += 6;
+          else if (c.qid && (c.qid === 'movie' || c.qid === 'tvSeries' || c.qid === 'tvMiniSeries')) score += 2;
+          const cTitle = normalizeForCompare(c.l || '');
+          if (cTitle === normalizedTarget) score += 10;
+          else if (cTitle.startsWith(normalizedTarget) || normalizedTarget.startsWith(cTitle)) score += 5;
+          else if (cTitle.includes(normalizedTarget) || normalizedTarget.includes(cTitle)) score += 3;
+          // Word overlap boost for subtitles / slight differences
+          const targetWords = normalizedTarget.split(' ').filter((w) => w.length >= 3);
+          const candWords = new Set(cTitle.split(' '));
+          if (targetWords.length > 0) {
+            const overlap = targetWords.filter((w) => candWords.has(w)).length / targetWords.length;
+            if (overlap >= 0.75) score += 5;
+            else if (overlap >= 0.5) score += 2;
+          }
+          if (year && c.y) {
+            if (c.y === year) score += 10;
+            else if (Math.abs(c.y - year) === 1) score += 4;
+            else score -= 4;
+          }
+          if (score > bestScore) {
+            bestScore = score;
+            bestItem = c;
+          }
+        }
+        if (bestScore >= 14) break;
+      }
+
+      if (bestItem && bestScore >= 4 && bestItem.i?.imageUrl) {
+        imdbId = bestItem.id;
+        posterUrl = resizeImdbImage(bestItem.i.imageUrl, 600);
+        backdropUrl = resizeImdbImage(bestItem.i.imageUrl, 1280);
+        if (bestItem.s) cast = bestItem.s;
+        if (bestItem.y && !matchedYear) matchedYear = bestItem.y;
+        if (bestItem.l) matchedTitle = bestItem.l;
+      }
     }
 
-    // 2. TVMaze for TV series summaries, genres, and fallback poster
+    // 2. TVMaze for TV series summaries, genres, fallback poster, AND official episode titles/stills
     if (kind === 'series') {
       try {
-        const tvRes = await fetch(
-          `https://api.tvmaze.com/singlesearch/shows?q=${encodeURIComponent(titleRaw)}`
-        );
-        if (tvRes.ok) {
-          const tv = (await tvRes.json()) as {
-            name?: string;
-            premiered?: string;
-            genres?: string[];
-            summary?: string;
-            image?: { original?: string; medium?: string };
-          };
+        type TvMazeShow = {
+          id?: number;
+          name?: string;
+          premiered?: string;
+          genres?: string[];
+          summary?: string;
+          image?: { original?: string; medium?: string };
+        };
+        let tv: TvMazeShow | null = null;
+
+        if (imdbId) {
+          const byImdb = await fetch(`https://api.tvmaze.com/lookup/shows?imdb=${encodeURIComponent(imdbId)}`);
+          if (byImdb.ok) tv = (await byImdb.json()) as TvMazeShow;
+        }
+        if (!tv && (matchedTitle || titleRaw)) {
+          const q = matchedTitle || titleRaw;
+          const byQuery = await fetch(
+            `https://api.tvmaze.com/singlesearch/shows?q=${encodeURIComponent(q)}`
+          );
+          if (byQuery.ok) tv = (await byQuery.json()) as TvMazeShow;
+        }
+
+        if (tv) {
           if (tv.summary) {
             overview = tv.summary.replace(/<[^>]+>/g, '').trim();
           }
@@ -1005,6 +1156,37 @@ async function startServer() {
             const yr = Number(tv.premiered.slice(0, 4));
             if (yr >= 1900) matchedYear = yr;
           }
+          if (!matchedTitle && tv.name) matchedTitle = tv.name;
+
+          // Fetch official episode titles & landscape stills (capped sensibly)
+          if (tv.id) {
+            try {
+              const epRes = await fetch(`https://api.tvmaze.com/shows/${tv.id}/episodes`);
+              if (epRes.ok) {
+                const rawEps = (await epRes.json()) as Array<{
+                  season?: number;
+                  number?: number;
+                  name?: string;
+                  summary?: string;
+                  image?: { medium?: string; original?: string };
+                }>;
+                const map: Record<string, { title?: string; imageUrl?: string; summary?: string }> = {};
+                for (const ep of rawEps.slice(0, 400)) {
+                  if (typeof ep.season !== 'number' || typeof ep.number !== 'number') continue;
+                  const key = `S${String(ep.season).padStart(2, '0')}E${String(ep.number).padStart(2, '0')}`;
+                  const img = ep.image?.medium || ep.image?.original;
+                  map[key] = {
+                    title: ep.name?.trim() || undefined,
+                    imageUrl: wrapAllowedMetaProxy(img),
+                    summary: ep.summary ? ep.summary.replace(/<[^>]+>/g, '').trim().slice(0, 260) : undefined,
+                  };
+                }
+                if (Object.keys(map).length > 0) episodes = map;
+              }
+            } catch {
+              // ignore episode fetch error
+            }
+          }
         }
       } catch {
         // ignore
@@ -1013,8 +1195,9 @@ async function startServer() {
 
     // 3. Wikipedia REST summary for movie synopses (and poster fallback)
     if (!overview || !posterUrl) {
+      const wikiCandidateTitle = matchedTitle || titleRaw;
       try {
-        const slug = encodeURIComponent(titleRaw.replace(/\s+/g, '_'));
+        const slug = encodeURIComponent(wikiCandidateTitle.replace(/\s+/g, '_'));
         const wikiRes = await fetch(
           `https://en.wikipedia.org/api/rest_v1/page/summary/${slug}`,
           { headers: { 'User-Agent': 'Lumaire/1.0' } }
@@ -1033,9 +1216,11 @@ async function startServer() {
                 overview = firstPara;
               } else {
                 const clipped = firstPara.slice(0, 420);
-                const lastSentence = Math.max(clipped.lastIndexOf('. '), clipped.lastIndexOf('! '), clipped.lastIndexOf('? '));
-                if (lastSentence >= 140) {
-                  overview = clipped.slice(0, lastSentence + 1).trim();
+                // Prefer sentence boundary avoiding single-letter initials like "James T."
+                const sentenceMatch = [...clipped.matchAll(/(?<![A-Z])[.!?]\s/g)];
+                const lastEnd = sentenceMatch.length > 0 ? sentenceMatch[sentenceMatch.length - 1].index : -1;
+                if (typeof lastEnd === 'number' && lastEnd >= 140) {
+                  overview = clipped.slice(0, lastEnd + 1).trim();
                 } else {
                   const lastSpace = clipped.lastIndexOf(' ');
                   overview = `${(lastSpace > 0 ? clipped.slice(0, lastSpace) : clipped).trim()}…`;
@@ -1053,28 +1238,17 @@ async function startServer() {
       }
     }
 
-    const wrapProxy = (u?: string) => {
-      if (!u) return undefined;
-      try {
-        const parsed = new URL(u);
-        if (parsed.protocol === 'https:' && ALLOWED_META_IMG_HOSTS.has(parsed.hostname.toLowerCase())) {
-          return `/api/metadata/image?url=${encodeURIComponent(u)}`;
-        }
-      } catch {
-        return undefined;
-      }
-      return undefined;
-    };
-
     const result = {
+      imdbId,
       matchedTitle,
       year: matchedYear,
-      posterUrl: wrapProxy(posterUrl),
-      backdropUrl: wrapProxy(backdropUrl || posterUrl),
+      posterUrl: wrapAllowedMetaProxy(posterUrl),
+      backdropUrl: wrapAllowedMetaProxy(backdropUrl || posterUrl),
       overview,
       cast,
       genres,
-      found: Boolean(posterUrl || overview),
+      episodes,
+      found: Boolean(posterUrl || overview || imdbId),
     };
 
     if (metadataCache.size >= 400) {
@@ -1084,6 +1258,46 @@ async function startServer() {
     metadataCache.set(cacheKey, { data: result, cachedAt: Date.now() });
 
     res.json(result);
+  });
+
+  // Allowlisted poster download endpoint (streams IMDb/TVMaze/Wikipedia image as attachment)
+  app.get('/api/metadata/download', async (req: Request, res: Response) => {
+    const raw = typeof req.query.url === 'string' ? req.query.url : '';
+    const rawName = sanitizePlainText(req.query.filename, 80).replace(/[^a-zA-Z0-9._-]/g, '_') || 'poster.jpg';
+    const filename = rawName.endsWith('.jpg') || rawName.endsWith('.png') || rawName.endsWith('.webp')
+      ? rawName
+      : `${rawName}.jpg`;
+
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      res.status(400).end();
+      return;
+    }
+    if (parsed.protocol !== 'https:' || !ALLOWED_META_IMG_HOSTS.has(parsed.hostname.toLowerCase())) {
+      res.status(403).end();
+      return;
+    }
+
+    try {
+      const upstream = await fetch(parsed.toString(), {
+        headers: { 'User-Agent': 'Lumaire/1.0' },
+      });
+      const ct = upstream.headers.get('content-type') || '';
+      if (!upstream.ok || !upstream.body || !ct.startsWith('image/')) {
+        res.status(404).end();
+        return;
+      }
+      res.setHeader('Content-Type', ct);
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.setHeader('Cache-Control', 'no-store');
+      const nodeStream = Readable.fromWeb(upstream.body as unknown as import('stream/web').ReadableStream);
+      nodeStream.on('error', () => res.destroy());
+      nodeStream.pipe(res);
+    } catch {
+      if (!res.headersSent) res.status(404).end();
+    }
   });
 
   // Strict allowlisted image proxy for movie/TV posters (enables reliable display + canvas color extraction)

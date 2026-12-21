@@ -19,30 +19,55 @@ import {
 const VIDEO_EXT_RE = /\.(mp4|m4v|mov|webm|mkv|avi|ogv|ts|m2ts)$/i;
 
 const RELEASE_NOISE_RE =
-  /\b(2160p|1440p|1080p|720p|480p|4k|uhd|fhd|hd|sd|hdr10\+?|hdr|dv|dovi|dolby[\s._-]*vision|bluray|blu[\s._-]*ray|bdrip|brrip|remux|web[\s._-]*dl|web[\s._-]*rip|webrip|hdtv|dvdrip|x264|x265|h\.?264|h\.?265|hevc|av1|aac|ac3|eac3|dts[\s._-]*hd|dts|truehd|atmos|flac|5\.1|7\.1|10bit|8bit|proper|repack|extended|unrated|directors?[\s._-]*cut|imax|dual[\s._-]*audio|multi|subbed|dubbed)\b/gi;
+  /\b(2160p|1440p|1080p|720p|480p|576p|4k|uhd|fhd|hdr10\+?|hdr|dv|dovi|dolby[\s._-]*vision|bluray|blu[\s._-]*ray|bdrip|brrip|remux|web[\s._-]*dl|web[\s._-]*rip|webrip|hdtv|dvdrip|dvdscr|hdrip|hdcam|camrip|x264|x265|h[\s.]?264|h[\s.]?265|hevc|av1|xvid|divx|aac(?:\s*2\.0|\s*5\.1)?|ac3|eac3|ddp?[\s.]?5[\s.]?1|dts[\s._-]*hd|dts|truehd|atmos|flac|mp3|5\.1|7\.1|2\.0|10bit|8bit|proper|repack|internal|real|extended|unrated|theatrical|directors?[\s._-]*cut|imax|dual[\s._-]*audio|multi|subbed|dubbed|pl|eng|en|polish|lektor|napisy|yify|yts|rarbg|joy|ettv|eztv|amzn|nf|dsnp|hmax|atvp|pcok)\b/gi;
+
+const ROMAN_NUMERALS = new Set(['II', 'III', 'IV', 'VI', 'VII', 'VIII', 'IX', 'XI', 'XII']);
 
 function titleCase(str: string): string {
-  const minor = new Set(['a', 'an', 'the', 'and', 'but', 'or', 'for', 'nor', 'of', 'on', 'in', 'to', 'at', 'by']);
+  const minor = new Set(['a', 'an', 'the', 'and', 'but', 'or', 'for', 'nor', 'of', 'on', 'in', 'to', 'at', 'by', 'vs']);
   return str
     .split(/\s+/)
     .filter(Boolean)
     .map((word, idx) => {
-      if (/^[A-Z0-9]{2,5}$/.test(word)) return word;
+      const upper = word.toUpperCase();
+      if (ROMAN_NUMERALS.has(upper)) return upper;
+      if (/^[A-Z0-9]{2,5}$/.test(word) && !/[AEIOUY]{2}/.test(word)) return word;
+      if (/^[A-Z][a-zA-Z]*\d+$/.test(word)) return word;
       const lower = word.toLowerCase();
       if (idx > 0 && minor.has(lower)) return lower;
-      return lower.charAt(0).toUpperCase() + lower.slice(1);
+      // Preserve hyphenated capitalization like Sci-Fi, Spider-Man
+      return lower
+        .split('-')
+        .map((part) => {
+          if (!part) return part;
+          // Handle apostrophes like don't, it's, I'll
+          return part.charAt(0).toUpperCase() + part.slice(1);
+        })
+        .join('-');
     })
     .join(' ');
 }
 
-function cleanSeparators(raw: string): string {
+function stripDanglingBracketsAndPunct(raw: string): string {
   return raw
+    // Remove balanced square/curly brackets always
     .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\{[^}]*\}/g, ' ')
+    // Remove balanced parens unless they contain just a 4-digit year
     .replace(/\((?!(?:19|20)\d{2}\))[^)]*\)/g, ' ')
+    // Remove any leftover unbalanced parens/brackets anywhere
+    .replace(/[\[\](){}]+/g, ' ')
+    // Replace dot/underscore separators (preserve decimals not common in titles)
     .replace(/[._]+/g, ' ')
-    .replace(/\s*-\s*$/g, '')
-    .replace(/\s+/g, ' ')
+    // Clean stray leading/trailing dashes, colons, commas
+    .replace(/^[\s\-–—:,;]+/, '')
+    .replace(/[\s\-–—:,;]+$/, '')
+    .replace(/\s{2,}/g, ' ')
     .trim();
+}
+
+function cleanSeparators(raw: string): string {
+  return stripDanglingBracketsAndPunct(raw);
 }
 
 function detectResolution(name: string, width: number, height: number): ParsedMeta['resolution'] {
@@ -68,15 +93,25 @@ function extractTechnicalTags(name: string): string[] {
 }
 
 function stripNoise(raw: string): string {
-  // Trim trailing release group after hyphen only when noise follows
   const withoutExt = raw.replace(VIDEO_EXT_RE, '');
-  const noiseMatch = withoutExt.search(RELEASE_NOISE_RE);
-  const clipped = noiseMatch > 2 ? withoutExt.slice(0, noiseMatch) : withoutExt;
-  return cleanSeparators(clipped.replace(RELEASE_NOISE_RE, ' '));
+  // First strip balanced (...) / [...] / {...} blocks that contain release noise (or all bracketed tags)
+  const preCleaned = withoutExt
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\{[^}]*\}/g, ' ')
+    .replace(/\((?!(?:19|20)\d{2}\))[^)]*\)/g, ' ');
+
+  // Reset regex lastIndex before searching
+  RELEASE_NOISE_RE.lastIndex = 0;
+  const noiseMatch = preCleaned.search(RELEASE_NOISE_RE);
+  const clipped = noiseMatch > 2 ? preCleaned.slice(0, noiseMatch) : preCleaned;
+  RELEASE_NOISE_RE.lastIndex = 0;
+  const cleaned = stripDanglingBracketsAndPunct(clipped.replace(RELEASE_NOISE_RE, ' '));
+  // Remove trailing single-word release tag separated by " - " (e.g., "Title - GROUP")
+  return cleaned.replace(/\s+-\s+[A-Za-z0-9]{2,12}$/, '').trim();
 }
 
 function extractYear(raw: string): { year?: number; rest: string } {
-  const match = raw.match(/(?:^|[\s._(\[-])((?:19\d{2}|20[0-2]\d))(?:$|[\s._)\]-])/);
+  const match = raw.match(/(?:^|[\s._(\[-])((?:19\d{2}|20[0-3]\d))(?:$|[\s._)\]-])/);
   if (!match) return { rest: raw };
   const year = Number(match[1]);
   const index = raw.indexOf(match[1]);
@@ -91,8 +126,14 @@ function extractYear(raw: string): { year?: number; rest: string } {
 }
 
 function isSeasonFolderName(name: string): number | null {
-  const m = name.trim().match(/^(?:season|series|s)\s*0*(\d{1,2})$/i);
+  const m = name.trim().match(/^(?:season|series|sezon|s)\s*0*(\d{1,2})$/i);
   return m ? Number(m[1]) : null;
+}
+
+function isGenericMediaFolder(name: string): boolean {
+  return /^(movies?|films?|filmy|series|tv|tv shows?|shows?|seriale|videos?|downloads?|media|my drive|shared)$/i.test(
+    name.trim()
+  );
 }
 
 export function parseMediaFile(file: MediaFile): ParsedMeta {
@@ -108,12 +149,36 @@ export function parseMediaFile(file: MediaFile): ParsedMeta {
   const parentFolder = pathParts[pathParts.length - 2] || '';
   const folderSeasonNum = isSeasonFolderName(immediateFolder);
 
+  // Pick a more descriptive folder title when filename omits the full series name (e.g. "Enterprise" inside "Star Trek: Enterprise")
+  const candidateFolderSeries =
+    folderSeasonNum !== null
+      ? parentFolder
+      : !isGenericMediaFolder(immediateFolder)
+      ? immediateFolder
+      : '';
+
+  const pickBestSeriesTitle = (fromFile: string): string => {
+    const cleanFile = cleanSeparators(fromFile);
+    const cleanFolder = candidateFolderSeries
+      ? cleanSeparators(extractYear(candidateFolderSeries).rest || candidateFolderSeries)
+      : '';
+    if (
+      cleanFolder &&
+      cleanFile &&
+      cleanFolder.toLowerCase().includes(cleanFile.toLowerCase()) &&
+      cleanFolder.length > cleanFile.length
+    ) {
+      return titleCase(cleanFolder);
+    }
+    return titleCase(cleanFile || cleanFolder || 'Untitled Series');
+  };
+
   // Pattern 1: Standard S01E02 / S1 E02 / S01E02-E03
   const seMatch = withoutExt.match(/^(.*?)[\s._-]*S(\d{1,2})[\s._-]*E(\d{1,3})(?:[-E\d]*)(.*)$/i);
   if (seMatch) {
-    const rawSeries = stripNoise(seMatch[1]) || (folderSeasonNum !== null ? parentFolder : '');
+    const rawSeries = stripNoise(seMatch[1]) || candidateFolderSeries;
     const { year, rest } = extractYear(rawSeries);
-    const cleanedSeries = titleCase(cleanSeparators(rest || rawSeries) || 'Untitled Series');
+    const cleanedSeries = pickBestSeriesTitle(rest || rawSeries);
     const seasonNumber = Number(seMatch[2]);
     const episodeNumber = Number(seMatch[3]);
     const epRest = stripNoise(seMatch[4]);
@@ -121,7 +186,7 @@ export function parseMediaFile(file: MediaFile): ParsedMeta {
 
     return {
       cleanTitle: episodeTitle,
-      year,
+      year: year ?? (candidateFolderSeries ? extractYear(candidateFolderSeries).year : undefined),
       resolution,
       tags,
       isEpisode: true,
@@ -135,9 +200,9 @@ export function parseMediaFile(file: MediaFile): ParsedMeta {
   // Pattern 2: 1x02 format
   const xMatch = withoutExt.match(/^(.*?)[\s._-]+(\d{1,2})x(\d{2,3})(.*)$/i);
   if (xMatch) {
-    const rawSeries = stripNoise(xMatch[1]);
+    const rawSeries = stripNoise(xMatch[1]) || candidateFolderSeries;
     const { year, rest } = extractYear(rawSeries);
-    const cleanedSeries = titleCase(cleanSeparators(rest || rawSeries) || 'Untitled Series');
+    const cleanedSeries = pickBestSeriesTitle(rest || rawSeries);
     const seasonNumber = Number(xMatch[2]);
     const episodeNumber = Number(xMatch[3]);
     const epRest = stripNoise(xMatch[4]);
@@ -145,7 +210,7 @@ export function parseMediaFile(file: MediaFile): ParsedMeta {
 
     return {
       cleanTitle: episodeTitle,
-      year,
+      year: year ?? (candidateFolderSeries ? extractYear(candidateFolderSeries).year : undefined),
       resolution,
       tags,
       isEpisode: true,
