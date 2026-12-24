@@ -8,6 +8,8 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
@@ -22,9 +24,16 @@ import pl.entervive.lumaire.core.model.SegmentRange
 import pl.entervive.lumaire.core.model.SubtitleSidecar
 
 data class ActiveSkipPrompt(
-    val kind: String, // "intro" | "recap" | "outro"
+    val kind: String, // "intro" | "recap"
     val label: String,
     val targetSec: Double,
+)
+
+data class EmbeddedTextTrack(
+    val groupIndex: Int,
+    val trackIndex: Int,
+    val label: String,
+    val language: String?,
 )
 
 data class PlayerSnapshot(
@@ -35,6 +44,10 @@ data class PlayerSnapshot(
     val playbackSpeed: Float = 1.0f,
     val playbackMode: PlaybackMode = PlaybackMode.DIRECT,
     val selectedSubtitleId: String? = null,
+    val subtitlesEnabled: Boolean = true,
+    val availableTextTracks: List<EmbeddedTextTrack> = emptyList(),
+    val hasUnsupportedAudio: Boolean = false,
+    val inCreditsOrEnding: Boolean = false,
     val error: String? = null,
     val ended: Boolean = false,
     val skipPrompt: ActiveSkipPrompt? = null,
@@ -64,6 +77,7 @@ class LumairePlaybackEngine(
     private var autoSkipRecap: Boolean = false
     private val autoSkippedKinds = mutableSetOf<String>()
     private var streamStartOffsetMs: Long = 0L
+    private var lastTracks: Tracks = Tracks.EMPTY
 
     private val listener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -71,9 +85,46 @@ class LumairePlaybackEngine(
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
+            val isEnded = playbackState == Player.STATE_ENDED
             _snapshot.value = _snapshot.value.copy(
                 isBuffering = playbackState == Player.STATE_BUFFERING,
-                ended = playbackState == Player.STATE_ENDED,
+                ended = isEnded,
+                inCreditsOrEnding = if (isEnded) true else _snapshot.value.inCreditsOrEnding,
+            )
+        }
+
+        override fun onTracksChanged(tracks: Tracks) {
+            lastTracks = tracks
+            val textTracks = mutableListOf<EmbeddedTextTrack>()
+            var hasAudioGroup = false
+            var hasSelectedAudio = false
+
+            tracks.groups.forEachIndexed { groupIdx, group ->
+                when (group.type) {
+                    C.TRACK_TYPE_AUDIO -> {
+                        hasAudioGroup = true
+                        if (group.isSelected) hasSelectedAudio = true
+                    }
+                    C.TRACK_TYPE_TEXT -> {
+                        for (trackIdx in 0 until group.length) {
+                            val format = group.getTrackFormat(trackIdx)
+                            val label = format.label
+                                ?: format.language?.uppercase()
+                                ?: "Subtitle ${textTracks.size + 1}"
+                            textTracks += EmbeddedTextTrack(
+                                groupIndex = groupIdx,
+                                trackIndex = trackIdx,
+                                label = label,
+                                language = format.language,
+                            )
+                        }
+                    }
+                }
+            }
+
+            _snapshot.value = _snapshot.value.copy(
+                availableTextTracks = textTracks,
+                hasUnsupportedAudio = hasAudioGroup && !hasSelectedAudio,
             )
         }
 
@@ -94,31 +145,38 @@ class LumairePlaybackEngine(
         mimeType: String? = null,
         subtitleUrl: String? = null,
         subtitle: SubtitleSidecar? = null,
+        subtitlesEnabled: Boolean = true,
         startPositionSec: Double = 0.0,
         streamOffsetSec: Double = 0.0,
         playbackMode: PlaybackMode = PlaybackMode.DIRECT,
         speed: Float = 1.0f,
     ) {
         streamStartOffsetMs = (streamOffsetSec * 1000.0).toLong().coerceAtLeast(0L)
+        autoSkippedKinds.clear()
         val itemBuilder = MediaItem.Builder().setUri(Uri.parse(streamUrl))
         if (streamUrl.contains(".m3u8", ignoreCase = true)) {
             itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
-        } else if (!mimeType.isNullOrBlank()) {
+        } else if (!mimeType.isNullOrBlank() && playbackMode == PlaybackMode.DIRECT) {
             itemBuilder.setMimeType(mimeType)
+        } else if (playbackMode != PlaybackMode.DIRECT) {
+            itemBuilder.setMimeType(MimeTypes.VIDEO_MP4)
         }
 
-        if (!subtitleUrl.isNullOrBlank() && subtitle != null) {
+        if (!subtitleUrl.isNullOrBlank()) {
+            val subLabel = subtitle?.language ?: "Subtitles"
             val subConfig = MediaItem.SubtitleConfiguration.Builder(Uri.parse(subtitleUrl))
                 .setMimeType(MimeTypes.TEXT_VTT)
-                .setLanguage(subtitle.language.take(12))
-                .setLabel(subtitle.language)
+                .setLanguage(subLabel.take(12))
+                .setLabel(subLabel)
                 .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
                 .build()
             itemBuilder.setSubtitleConfigurations(listOf(subConfig))
         }
 
+        // Only disable text tracks when the user explicitly turns subtitles off so embedded MKV/MP4 subs remain available
         exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
-            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, subtitleUrl.isNullOrBlank())
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !subtitlesEnabled)
             .build()
 
         exoPlayer.setMediaItem(itemBuilder.build())
@@ -133,9 +191,36 @@ class LumairePlaybackEngine(
             isBuffering = true,
             error = null,
             ended = false,
+            inCreditsOrEnding = false,
+            hasUnsupportedAudio = false,
             playbackMode = playbackMode,
             playbackSpeed = speed,
             selectedSubtitleId = subtitle?.id,
+            subtitlesEnabled = subtitlesEnabled,
+            skipPrompt = null,
+        )
+    }
+
+    fun setSubtitlesEnabled(enabled: Boolean) {
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !enabled)
+            .build()
+        _snapshot.value = _snapshot.value.copy(
+            subtitlesEnabled = enabled,
+            selectedSubtitleId = if (!enabled) null else _snapshot.value.selectedSubtitleId,
+        )
+    }
+
+    fun selectEmbeddedTextTrack(groupIndex: Int, trackIndex: Int) {
+        val group = lastTracks.groups.getOrNull(groupIndex) ?: return
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .addOverride(TrackSelectionOverride(group.mediaTrackGroup, trackIndex))
+            .build()
+        _snapshot.value = _snapshot.value.copy(
+            subtitlesEnabled = true,
+            selectedSubtitleId = "embedded:$groupIndex:$trackIndex",
         )
     }
 
@@ -152,6 +237,21 @@ class LumairePlaybackEngine(
 
     fun togglePlayPause() {
         if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+    }
+
+    fun pause() {
+        exoPlayer.pause()
+    }
+
+    fun stopAndClear() {
+        exoPlayer.playWhenReady = false
+        exoPlayer.stop()
+        exoPlayer.clearMediaItems()
+        lastTracks = Tracks.EMPTY
+        currentSegments = null
+        autoSkippedKinds.clear()
+        streamStartOffsetMs = 0L
+        _snapshot.value = PlayerSnapshot()
     }
 
     fun seekBy(deltaMs: Long) {
@@ -201,11 +301,17 @@ class LumairePlaybackEngine(
             }
         }
 
+        val segOutro = currentSegments?.outro
+        val inEnding = _snapshot.value.ended ||
+            (segOutro != null && posSec >= segOutro.startSec) ||
+            (durSec > 120.0 && (durSec - posSec) <= 20.0)
+
         _snapshot.value = _snapshot.value.copy(
             positionMs = posMs,
             durationMs = durMs,
             isPlaying = exoPlayer.isPlaying,
             skipPrompt = prompt,
+            inCreditsOrEnding = inEnding,
         )
     }
 
@@ -221,10 +327,6 @@ class LumairePlaybackEngine(
         }
         if (matches(seg.intro) && "intro" !in autoSkippedKinds) {
             return ActiveSkipPrompt("intro", "Skip Intro", seg.intro!!.endSec ?: posSec + 85.0)
-        }
-        if (matches(seg.outro) && "outro" !in autoSkippedKinds) {
-            val end = seg.outro!!.endSec ?: durSec
-            return ActiveSkipPrompt("outro", "Skip Credits", end)
         }
         return null
     }

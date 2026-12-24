@@ -2,22 +2,27 @@ package pl.entervive.lumaire
 
 import android.content.Intent
 import android.os.Bundle
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CollectionsBookmark
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -30,7 +35,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import pl.entervive.lumaire.core.design.LumaireColors
 import pl.entervive.lumaire.core.design.LumaireTheme
@@ -52,8 +59,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
         playbackEngine = LumairePlaybackEngine(this, viewModel.repository.httpClient)
         handlePairingIntent(intent)
+        viewModel.tryRestoreSession(this)
 
         setContent {
             LumaireTheme {
@@ -64,6 +76,7 @@ class MainActivity : AppCompatActivity() {
                 val selectedItemId by viewModel.selectedItemId.collectAsState()
                 val activePlayback by viewModel.activePlayback.collectAsState()
                 val isSigningIn by viewModel.isSigningIn.collectAsState()
+                val isRestoring by viewModel.isRestoringSession.collectAsState()
                 val authError by viewModel.authError.collectAsState()
                 val showLinkTv by viewModel.showLinkTv.collectAsState()
                 val pendingTvCode by viewModel.pendingTvCode.collectAsState()
@@ -71,6 +84,8 @@ class MainActivity : AppCompatActivity() {
                 val isApprovingTv by viewModel.isApprovingTv.collectAsState()
                 val tvApprovedDevice by viewModel.tvApprovedDevice.collectAsState()
                 val imdbResults by viewModel.imdbResults.collectAsState()
+                val onlineSubtitles by viewModel.onlineSubtitles.collectAsState()
+                val isSearchingSubs by viewModel.isSearchingSubtitles.collectAsState()
                 val castDevice by viewModel.connectedCastDevice.collectAsState()
                 val castStatus by viewModel.castStatus.collectAsState()
 
@@ -97,13 +112,23 @@ class MainActivity : AppCompatActivity() {
                 when {
                     activePlayback != null -> {
                         val pb = activePlayback!!
-                        val initProg = state.progressMap[pb.file.id]
+                        val nextEp = viewModel.findNextEpisode(pb.item, pb.episode)
+                        val suggested = if (nextEp == null) viewModel.findSuggestedNextItem(pb.item) else null
                         MobilePlayerScreen(
                             playback = pb,
                             engine = playbackEngine,
+                            sessionId = session?.mediaSessionId,
+                            driveThumbUrl = { sid, fid -> viewModel.repository.api.driveThumbUrl(sid, fid) },
+                            driveSubtitleUrl = { sid, fid -> viewModel.repository.api.subtitleUrl(sid, fid) },
+                            itemArtwork = state.artworkMap[pb.item.id],
+                            suggestedItemArtwork = suggested?.let { state.artworkMap[it.id] },
+                            progressMap = state.progressMap,
                             connectedCastDevice = castDevice,
-                            nextEpisode = viewModel.findNextEpisode(pb.item, pb.episode),
-                            initialPositionSec = if (initProg?.completed == false) initProg.positionSec else 0.0,
+                            nextEpisode = nextEp,
+                            suggestedItem = suggested,
+                            onlineSubtitles = onlineSubtitles,
+                            isSearchingSubtitles = isSearchingSubs,
+                            autoplayNext = state.settings.autoplayNext,
                             autoSkipIntro = state.settings.autoSkipIntro,
                             autoSkipRecap = state.settings.autoSkipRecap,
                             defaultSpeed = state.settings.defaultSpeed.toFloat(),
@@ -111,10 +136,27 @@ class MainActivity : AppCompatActivity() {
                                 viewModel.repository.saveProgress(pb.item, pb.file, pb.episode, pos, dur)
                             },
                             onSwitchMode = { mode, pos -> viewModel.switchPlaybackMode(pb, mode, pos) },
+                            onSelectDriveSubtitle = { url, sub, enabled, pos ->
+                                viewModel.attachSubtitleToPlayback(url, sub, enabled, pos)
+                            },
+                            onSearchOnlineSubtitles = { lang -> viewModel.searchOnlineSubtitles(pb, lang) },
+                            onSelectOnlineSubtitle = { cand, pos -> viewModel.loadOnlineSubtitle(cand, pos) },
                             onCast = { pos -> viewModel.castCurrentPlayback(pb, pos) },
-                            onPlayNext = { next -> viewModel.startPlayback(pb.item, next.file, next) },
+                            onPlayNextEpisode = { next -> viewModel.startPlayback(pb.item, next.file, next) },
+                            onPlaySuggestedItem = { nextItem -> viewModel.quickPlay(nextItem) },
                             onClose = { viewModel.closePlayback() },
                         )
+                    }
+
+                    session == null && isRestoring -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(LumaireColors.CinemaBlack),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            CircularProgressIndicator(color = LumaireColors.CinemaAmber)
+                        }
                     }
 
                     session == null -> {
@@ -150,10 +192,13 @@ class MainActivity : AppCompatActivity() {
                             DetailScreen(
                                 item = item,
                                 state = state,
+                                sessionId = session?.mediaSessionId,
+                                driveThumbUrl = { sid, fid -> viewModel.repository.api.driveThumbUrl(sid, fid) },
                                 imdbResults = imdbResults,
                                 onBack = { viewModel.openDetails(null) },
                                 onPlayMovie = { movie -> viewModel.startPlayback(movie, movie.file, null) },
                                 onPlayEpisode = { series, ep -> viewModel.startPlayback(series, ep.file, ep) },
+                                onPlayExtra = { series, extra -> viewModel.startPlayback(series, extra.file, null) },
                                 onSearchImdb = { q -> viewModel.searchImdb(q, item.kind) },
                                 onSelectImdb = { id -> viewModel.applyImdbMatch(item, id) },
                                 onToggleCollection = { colId, itemId ->
@@ -170,7 +215,10 @@ class MainActivity : AppCompatActivity() {
                             containerColor = LumaireColors.CinemaBlack,
                             snackbarHost = { SnackbarHost(snackbarHostState) },
                             bottomBar = {
-                                NavigationBar(containerColor = LumaireColors.CinemaSurface) {
+                                NavigationBar(
+                                    containerColor = LumaireColors.CinemaSurface,
+                                    modifier = Modifier.border(0.5.dp, LumaireColors.CinemaBorder),
+                                ) {
                                     MobileTab.entries.forEach { entry ->
                                         val icon = when (entry) {
                                             MobileTab.LIBRARY -> Icons.Default.Home
@@ -200,11 +248,14 @@ class MainActivity : AppCompatActivity() {
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .background(LumaireColors.CinemaBlack)
-                                    .padding(padding),
+                                    .padding(padding)
+                                    .then(if (tab != MobileTab.LIBRARY) Modifier.statusBarsPadding() else Modifier),
                             ) {
                                 when (tab) {
                                     MobileTab.LIBRARY -> LibraryHomeScreen(
                                         state = state,
+                                        sessionId = session?.mediaSessionId,
+                                        driveThumbUrl = { sid, fid -> viewModel.repository.api.driveThumbUrl(sid, fid) },
                                         onOpenDetails = { viewModel.openDetails(it.id) },
                                         onQuickPlay = { viewModel.quickPlay(it) },
                                         onResumeEntry = { entry -> viewModel.startPlayback(entry.item, entry.file, entry.episode) },
@@ -254,6 +305,13 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    override fun onPause() {
+        if (!isInPictureInPictureMode) {
+            playbackEngine.pause()
+        }
+        super.onPause()
     }
 
     override fun onNewIntent(intent: Intent) {

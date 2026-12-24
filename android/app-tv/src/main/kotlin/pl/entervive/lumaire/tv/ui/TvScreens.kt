@@ -611,8 +611,8 @@ private fun TvUpNextCard(
 ) {
     var focused by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(if (focused) 1.05f else 1f, label = "upNextScale")
-    val epKey = entry.episode?.let { "${it.seasonNumber}x${it.episodeNumber}" }
-    val img = epKey?.let { art?.episodes?.get(it)?.imageUrl } ?: art?.backdropUrl ?: art?.posterUrl
+    val epArt = entry.episode?.let { art?.episodeArtwork(it.seasonNumber, it.episodeNumber) }
+    val img = epArt?.imageUrl ?: art?.backdropUrl ?: art?.posterUrl
 
     Column(
         modifier = Modifier
@@ -919,7 +919,7 @@ fun TvDetailScreen(
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                     items(season.episodes, key = { it.id }) { ep ->
                         val prog = state.progressMap[ep.id]
-                        val epArt = art?.episodes?.get("${ep.seasonNumber}x${ep.episodeNumber}")
+                        val epArt = art?.episodeArtwork(ep.seasonNumber, ep.episodeNumber)
                         var focused by remember { mutableStateOf(false) }
                         val scale by animateFloatAsState(if (focused) 1.05f else 1f, label = "epScale")
                         Column(

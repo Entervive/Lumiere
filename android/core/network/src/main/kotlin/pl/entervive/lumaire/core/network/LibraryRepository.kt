@@ -61,6 +61,7 @@ class LibraryRepository(context: Context) {
         .build()
 
     val prefs = LocalPrefsStore(context.applicationContext)
+    val secureSession = SecureSessionStore(context.applicationContext)
     val sessions = SessionStore()
     val driveApi = DriveApiClient(httpClient)
     val api = LumaireApiClient(httpClient) { prefs.getServerUrl() }
@@ -123,6 +124,7 @@ class LibraryRepository(context: Context) {
     suspend fun signOut() {
         val oldSession = sessions.current?.mediaSessionId
         sessions.clear()
+        secureSession.clear()
         api.revokeMediaSession(oldSession)
     }
 
@@ -355,6 +357,32 @@ class LibraryRepository(context: Context) {
                 isSyncingDrive = false,
                 statusMessage = e.message ?: "Drive sync failed.",
             )
+        }
+    }
+
+    fun enrichItemArtwork(item: LibraryItem) {
+        val existing = _state.value.artworkMap[item.id]
+        val needsSeriesEpisodes = item.kind == "series" && existing?.episodes.isNullOrEmpty()
+        if (existing != null && existing.found && !needsSeriesEpisodes) return
+        if (!artworkInFlight.add(item.id)) return
+        scope.launch {
+            try {
+                val meta = api.lookupArtwork(
+                    title = item.title,
+                    kind = item.kind,
+                    year = item.year,
+                    imdbId = existing?.imdbId,
+                    manualMatch = existing?.manualMatch ?: false,
+                )
+                if (meta.found || existing == null) {
+                    val currentMap = _state.value.artworkMap.toMutableMap()
+                    currentMap[item.id] = if (existing != null && !meta.found) existing else meta
+                    prefs.saveArtworkMap(currentMap)
+                    _state.value = _state.value.copy(artworkMap = currentMap)
+                }
+            } finally {
+                artworkInFlight.remove(item.id)
+            }
         }
     }
 

@@ -117,6 +117,15 @@ data class EpisodeArtwork(
 )
 
 @Serializable
+data class OnlineSubtitleCandidate(
+    val id: String,
+    val lang: String,
+    val languageName: String,
+    val fileName: String,
+    val url: String,
+)
+
+@Serializable
 data class ArtworkMetadata(
     val imdbId: String? = null,
     val matchedTitle: String? = null,
@@ -133,7 +142,12 @@ data class ArtworkMetadata(
     val found: Boolean = false,
     val fetchedAt: Long = 0L,
     val updatedAt: Long = 0L,
-)
+) {
+    fun episodeArtwork(seasonNumber: Int, episodeNumber: Int): EpisodeArtwork? {
+        val sCode = LumaireFormats.formatEpisodeCode(seasonNumber, episodeNumber)
+        return episodes[sCode] ?: episodes["${seasonNumber}x${episodeNumber}"]
+    }
+}
 
 @Serializable
 data class ImdbSearchCandidate(

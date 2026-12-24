@@ -1,5 +1,6 @@
 package pl.entervive.lumaire.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -83,6 +85,7 @@ import pl.entervive.lumaire.core.model.ConnectedFolder
 import pl.entervive.lumaire.core.model.DriveFolder
 import pl.entervive.lumaire.core.model.ImdbSearchCandidate
 import pl.entervive.lumaire.core.model.LibraryEpisode
+import pl.entervive.lumaire.core.model.LibraryExtra
 import pl.entervive.lumaire.core.model.LibraryFilters
 import pl.entervive.lumaire.core.model.LibraryItem
 import pl.entervive.lumaire.core.model.LibraryMovie
@@ -114,6 +117,7 @@ fun SignedOutScreen(
                     listOf(Color(0xFF141008), LumaireColors.CinemaBlack, LumaireColors.CinemaBlack),
                 ),
             )
+            .statusBarsPadding()
             .padding(24.dp),
     ) {
         Column(
@@ -240,6 +244,8 @@ fun SignedOutScreen(
 @Composable
 fun LibraryHomeScreen(
     state: LumaireLibraryState,
+    sessionId: String?,
+    driveThumbUrl: (String, String) -> String,
     onOpenDetails: (LibraryItem) -> Unit,
     onQuickPlay: (LibraryItem) -> Unit,
     onResumeEntry: (UpNextEntry) -> Unit,
@@ -307,6 +313,8 @@ fun LibraryHomeScreen(
                     items(state.upNext, key = { it.key }) { entry ->
                         UpNextCard(
                             entry = entry,
+                            sessionId = sessionId,
+                            driveThumbUrl = driveThumbUrl,
                             art = state.artworkMap[entry.item.id],
                             onClick = { onResumeEntry(entry) },
                         )
@@ -455,11 +463,16 @@ private fun SectionHeader(title: String) {
 @Composable
 private fun UpNextCard(
     entry: UpNextEntry,
+    sessionId: String?,
+    driveThumbUrl: (String, String) -> String,
     art: ArtworkMetadata?,
     onClick: () -> Unit,
 ) {
-    val epKey = entry.episode?.let { "${it.seasonNumber}x${it.episodeNumber}" }
-    val imgUrl = epKey?.let { art?.episodes?.get(it)?.imageUrl } ?: art?.backdropUrl ?: art?.posterUrl
+    val epArt = entry.episode?.let { art?.episodeArtwork(it.seasonNumber, it.episodeNumber) }
+    val imgUrl = epArt?.imageUrl
+        ?: if (entry.file.hasThumbnail && sessionId != null) driveThumbUrl(sessionId, entry.file.id) else null
+        ?: art?.backdropUrl
+        ?: art?.posterUrl
     Column(
         modifier = Modifier
             .width(230.dp)
@@ -579,6 +592,24 @@ fun PosterCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            if (item.resolution.isNotBlank()) {
+                Surface(
+                    color = LumaireColors.CinemaBlack.copy(alpha = 0.78f),
+                    shape = RoundedCornerShape(5.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp)
+                        .border(0.5.dp, LumaireColors.CinemaBorderStrong, RoundedCornerShape(5.dp)),
+                ) {
+                    Text(
+                        text = item.resolution,
+                        color = LumaireColors.CinemaInk,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                    )
+                }
+            }
             if (status == "completed") {
                 Icon(
                     imageVector = Icons.Default.CheckCircle,
@@ -671,10 +702,13 @@ fun BrowseGridScreen(
 fun DetailScreen(
     item: LibraryItem,
     state: LumaireLibraryState,
+    sessionId: String?,
+    driveThumbUrl: (String, String) -> String,
     imdbResults: List<ImdbSearchCandidate>,
     onBack: () -> Unit,
     onPlayMovie: (LibraryMovie) -> Unit,
     onPlayEpisode: (LibrarySeries, LibraryEpisode) -> Unit,
+    onPlayExtra: (LibrarySeries, LibraryExtra) -> Unit,
     onSearchImdb: (String) -> Unit,
     onSelectImdb: (String) -> Unit,
     onToggleCollection: (collectionId: String, itemId: String) -> Unit,
@@ -683,6 +717,8 @@ fun DetailScreen(
     var selectedSeasonIdx by remember(item.id) { mutableIntStateOf(0) }
     var showImdbPicker by remember(item.id) { mutableStateOf(false) }
     var imdbQuery by remember(item.id) { mutableStateOf(item.title) }
+
+    BackHandler(onBack = onBack)
 
     Column(
         modifier = Modifier
@@ -693,7 +729,7 @@ fun DetailScreen(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(260.dp),
+                .height(270.dp),
         ) {
             val heroImg = art?.backdropUrl ?: art?.posterUrl
             if (!heroImg.isNullOrBlank()) {
@@ -707,14 +743,17 @@ fun DetailScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Brush.verticalGradient(listOf(Color(0x55050505), LumaireColors.CinemaBlack))),
+                    .background(Brush.verticalGradient(listOf(Color(0x88050505), Color(0x44050505), LumaireColors.CinemaBlack))),
             )
             IconButton(
                 onClick = onBack,
                 modifier = Modifier
-                    .padding(12.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(LumaireColors.CinemaBlack.copy(alpha = 0.7f)),
+                    .statusBarsPadding()
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(LumaireColors.CinemaBlack.copy(alpha = 0.78f))
+                    .border(1.dp, LumaireColors.CinemaBorderStrong, RoundedCornerShape(12.dp)),
             ) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = LumaireColors.CinemaInk)
             }
@@ -724,15 +763,41 @@ fun DetailScreen(
             modifier = Modifier.padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(item.title, style = MaterialTheme.typography.headlineLarge, color = LumaireColors.CinemaInk)
-            val metaParts = buildList {
-                item.year?.let { add(it.toString()) }
-                if (item.resolution.isNotBlank()) add(item.resolution)
-                if (item is LibraryMovie && item.durationSec > 0) add(LumaireFormats.formatDuration(item.durationSec))
-                if (item is LibrarySeries) add("${item.seasons.size} Seasons · ${item.episodeCount} Episodes")
-                addAll(item.tags.take(3))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalAlignment = Alignment.Bottom,
+            ) {
+                if (!art?.posterUrl.isNullOrBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .size(width = 88.dp, height = 132.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(LumaireColors.CinemaSurface)
+                            .border(1.dp, LumaireColors.CinemaBorderStrong, RoundedCornerShape(10.dp)),
+                    ) {
+                        AsyncImage(
+                            model = art?.posterUrl,
+                            contentDescription = item.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                }
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(item.title, style = MaterialTheme.typography.headlineMedium, color = LumaireColors.CinemaInk)
+                    val metaParts = buildList {
+                        item.year?.let { add(it.toString()) }
+                        if (item.resolution.isNotBlank()) add(item.resolution)
+                        if (item is LibraryMovie && item.durationSec > 0) add(LumaireFormats.formatDuration(item.durationSec))
+                        if (item is LibrarySeries) add("${item.seasons.size}S · ${item.episodeCount}E")
+                        addAll(item.tags.take(2))
+                    }
+                    Text(metaParts.joinToString(" · "), style = MaterialTheme.typography.bodyMedium, color = LumaireColors.CinemaAmber)
+                    if (item.genres.isNotEmpty()) {
+                        Text(item.genres.take(3).joinToString(" · "), style = MaterialTheme.typography.labelMedium, color = LumaireColors.CinemaMuted)
+                    }
+                }
             }
-            Text(metaParts.joinToString(" · "), style = MaterialTheme.typography.bodyMedium, color = LumaireColors.CinemaMuted)
 
             val overview = item.overview.ifBlank { art?.overview.orEmpty() }
             if (overview.isNotBlank()) {
@@ -859,7 +924,20 @@ fun DetailScreen(
             }
 
             if (item is LibrarySeries && item.seasons.isNotEmpty()) {
-                Spacer(Modifier.height(6.dp))
+                val season = item.seasons.getOrNull(selectedSeasonIdx) ?: item.seasons.first()
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("Episodes", style = MaterialTheme.typography.titleLarge, color = LumaireColors.CinemaInk)
+                    Text(
+                        "${season.episodes.size} episode${if (season.episodes.size == 1) "" else "s"}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = LumaireColors.CinemaMuted,
+                    )
+                }
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(item.seasons.size) { idx ->
                         val s = item.seasons[idx]
@@ -867,7 +945,9 @@ fun DetailScreen(
                         Surface(
                             color = if (selected) LumaireColors.CinemaAmber else LumaireColors.CinemaSurface,
                             shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier.clickable { selectedSeasonIdx = idx },
+                            modifier = Modifier
+                                .border(1.dp, if (selected) LumaireColors.CinemaAmber else LumaireColors.CinemaBorder, RoundedCornerShape(8.dp))
+                                .clickable { selectedSeasonIdx = idx },
                         ) {
                             Text(
                                 text = "Season ${s.seasonNumber}",
@@ -879,15 +959,19 @@ fun DetailScreen(
                         }
                     }
                 }
-                val season = item.seasons.getOrNull(selectedSeasonIdx) ?: item.seasons.first()
                 season.episodes.forEach { ep ->
                     val prog = state.progressMap[ep.id]
-                    val epArt = art?.episodes?.get("${ep.seasonNumber}x${ep.episodeNumber}")
+                    val epArt = art?.episodeArtwork(ep.seasonNumber, ep.episodeNumber)
+                    val img = epArt?.imageUrl
+                        ?: if (ep.file.hasThumbnail && sessionId != null) driveThumbUrl(sessionId, ep.file.id) else null
+                        ?: art?.backdropUrl
+                        ?: art?.posterUrl
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(RoundedCornerShape(12.dp))
                             .background(LumaireColors.CinemaSurface)
+                            .border(1.dp, LumaireColors.CinemaBorder, RoundedCornerShape(12.dp))
                             .clickable { onPlayEpisode(item, ep) }
                             .padding(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -895,15 +979,21 @@ fun DetailScreen(
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(width = 112.dp, height = 64.dp)
-                                .clip(RoundedCornerShape(6.dp))
+                                .size(width = 118.dp, height = 68.dp)
+                                .clip(RoundedCornerShape(8.dp))
                                 .background(LumaireColors.CinemaRaised),
                         ) {
-                            val img = epArt?.imageUrl ?: art?.backdropUrl ?: art?.posterUrl
                             if (!img.isNullOrBlank()) {
                                 AsyncImage(model = img, contentDescription = ep.title, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                             }
-                            if (prog != null && prog.progressFraction > 0f && !prog.completed) {
+                            if (prog?.completed == true) {
+                                Icon(
+                                    Icons.Default.CheckCircle,
+                                    "Watched",
+                                    tint = LumaireColors.CinemaAmber,
+                                    modifier = Modifier.align(Alignment.TopEnd).padding(4.dp).size(16.dp),
+                                )
+                            } else if (prog != null && prog.progressFraction > 0f) {
                                 Box(
                                     modifier = Modifier
                                         .align(Alignment.BottomStart)
@@ -913,7 +1003,7 @@ fun DetailScreen(
                                 )
                             }
                         }
-                        Column(Modifier.weight(1f)) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
                                 text = "${LumaireFormats.formatEpisodeCode(ep.seasonNumber, ep.episodeNumber)} · ${epArt?.title ?: ep.title}",
                                 color = LumaireColors.CinemaInk,
@@ -923,12 +1013,53 @@ fun DetailScreen(
                             )
                             val dur = LumaireFormats.formatDuration(ep.durationSec)
                             Text(
-                                text = if (prog?.completed == true) "Watched · $dur" else dur,
-                                color = LumaireColors.CinemaMuted,
+                                text = buildList {
+                                    if (prog?.completed == true) add("Watched")
+                                    if (dur.isNotBlank()) add(dur)
+                                }.joinToString(" · "),
+                                color = LumaireColors.CinemaAmber.copy(alpha = 0.85f),
                                 style = MaterialTheme.typography.labelMedium,
                             )
+                            if (!epArt?.summary.isNullOrBlank()) {
+                                Text(
+                                    text = epArt?.summary.orEmpty(),
+                                    color = LumaireColors.CinemaMuted,
+                                    fontSize = 11.sp,
+                                    lineHeight = 14.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                         Icon(Icons.Default.PlayArrow, "Play", tint = LumaireColors.CinemaAmber)
+                    }
+                }
+
+                if (item.extras.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    Text("Extras & Featurettes", style = MaterialTheme.typography.titleLarge, color = LumaireColors.CinemaInk)
+                    item.extras.forEach { extra ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(LumaireColors.CinemaSurface)
+                                .border(1.dp, LumaireColors.CinemaBorder, RoundedCornerShape(10.dp))
+                                .clickable { onPlayExtra(item, extra) }
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(Icons.Default.PlayArrow, "Play extra", tint = LumaireColors.CinemaAmber, modifier = Modifier.size(20.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(extra.title, color = LumaireColors.CinemaInk, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    listOfNotNull(extra.seasonNumber?.let { "Season $it" }, LumaireFormats.formatDuration(extra.durationSec).ifBlank { null }).joinToString(" · "),
+                                    color = LumaireColors.CinemaMuted,
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -1265,10 +1396,13 @@ fun LinkTvScreen(
 ) {
     var code by remember(initialCode) { mutableStateOf(initialCode.orEmpty()) }
 
+    BackHandler(onBack = onClose)
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(LumaireColors.CinemaBlack)
+            .statusBarsPadding()
             .padding(24.dp),
     ) {
         IconButton(onClick = onClose, modifier = Modifier.align(Alignment.TopEnd)) {

@@ -20,6 +20,7 @@ import pl.entervive.lumaire.core.model.ImdbSearchCandidate
 import pl.entervive.lumaire.core.model.ItemUserMeta
 import pl.entervive.lumaire.core.model.LumaireUser
 import pl.entervive.lumaire.core.model.MediaSegments
+import pl.entervive.lumaire.core.model.OnlineSubtitleCandidate
 import pl.entervive.lumaire.core.model.PlaybackMode
 import pl.entervive.lumaire.core.model.PlayerEnhancements
 import pl.entervive.lumaire.core.model.PlayerSettings
@@ -41,10 +42,22 @@ private data class ImdbSearchResponse(val results: List<ImdbSearchCandidate> = e
 private data class FirebaseIdpResponse(
     val localId: String,
     val idToken: String,
+    val refreshToken: String? = null,
     val email: String? = null,
     val emailVerified: Boolean = false,
     val displayName: String? = null,
     val photoUrl: String? = null,
+)
+
+@Serializable
+private data class FirebaseRefreshResponse(
+    val id_token: String,
+    val refresh_token: String,
+)
+
+@Serializable
+private data class OnlineSubtitleSearchResponse(
+    val results: List<OnlineSubtitleCandidate> = emptyList(),
 )
 
 @Serializable
@@ -162,7 +175,42 @@ class LumaireApiClient(
     fun driveThumbUrl(sessionId: String, fileId: String): String =
         "${baseUrl()}/api/drive/thumb/$sessionId/$fileId"
 
-    suspend fun exchangeGoogleIdTokenWithFirebase(googleIdToken: String): Pair<LumaireUser, String> =
+    fun onlineSubtitleUrl(rawUrl: String): String =
+        "${baseUrl()}/api/subtitles/fetch".toHttpUrl().newBuilder()
+            .addQueryParameter("url", rawUrl)
+            .build()
+            .toString()
+
+    suspend fun searchOnlineSubtitles(
+        imdbId: String,
+        kind: String,
+        season: Int? = null,
+        episode: Int? = null,
+        lang: String? = null,
+    ): List<OnlineSubtitleCandidate> = withContext(Dispatchers.IO) {
+        if (!Regex("""^tt[0-9]{4,12}$""").matches(imdbId)) return@withContext emptyList()
+        val builder = "${baseUrl()}/api/subtitles/search".toHttpUrl().newBuilder()
+            .addQueryParameter("imdbId", imdbId)
+            .addQueryParameter("kind", if (kind == "series") "series" else "movie")
+        if (kind == "series" && season != null && episode != null) {
+            builder.addQueryParameter("season", season.toString())
+            builder.addQueryParameter("episode", episode.toString())
+        }
+        if (!lang.isNullOrBlank() && lang != "all") {
+            builder.addQueryParameter("lang", lang)
+        }
+        try {
+            val req = Request.Builder().url(builder.build()).build()
+            httpClient.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) return@withContext emptyList()
+                json.decodeFromString<OnlineSubtitleSearchResponse>(res.body?.string().orEmpty()).results
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    suspend fun exchangeGoogleIdTokenWithFirebase(googleIdToken: String): Triple<LumaireUser, String, String?> =
         withContext(Dispatchers.IO) {
             val apiKey = LumaireConfig.FIREBASE_API_KEY
             require(apiKey.isNotBlank()) { "Firebase API key is not configured." }
@@ -182,13 +230,39 @@ class LumaireApiClient(
                     throw IllegalStateException("Firebase sign-in failed (${res.code}).")
                 }
                 val parsed = json.decodeFromString<FirebaseIdpResponse>(body)
-                LumaireUser(
-                    uid = parsed.localId,
-                    email = parsed.email,
-                    emailVerified = parsed.emailVerified,
-                    displayName = parsed.displayName ?: parsed.email?.substringBefore("@"),
-                    photoUrl = parsed.photoUrl,
-                ) to parsed.idToken
+                Triple(
+                    LumaireUser(
+                        uid = parsed.localId,
+                        email = parsed.email,
+                        emailVerified = parsed.emailVerified,
+                        displayName = parsed.displayName ?: parsed.email?.substringBefore("@"),
+                        photoUrl = parsed.photoUrl,
+                    ),
+                    parsed.idToken,
+                    parsed.refreshToken,
+                )
+            }
+        }
+
+    suspend fun refreshFirebaseIdToken(refreshToken: String): Pair<String, String> =
+        withContext(Dispatchers.IO) {
+            val apiKey = LumaireConfig.FIREBASE_API_KEY
+            require(apiKey.isNotBlank()) { "Firebase API key is not configured." }
+            val formBody = okhttp3.FormBody.Builder()
+                .add("grant_type", "refresh_token")
+                .add("refresh_token", refreshToken)
+                .build()
+            val req = Request.Builder()
+                .url("https://securetoken.googleapis.com/v1/token?key=$apiKey")
+                .post(formBody)
+                .build()
+            httpClient.newCall(req).execute().use { res ->
+                val body = res.body?.string().orEmpty()
+                if (!res.isSuccessful) {
+                    throw IllegalStateException("Session refresh failed (${res.code}).")
+                }
+                val parsed = json.decodeFromString<FirebaseRefreshResponse>(body)
+                parsed.id_token to parsed.refresh_token
             }
         }
 

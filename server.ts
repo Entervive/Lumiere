@@ -2366,6 +2366,166 @@ async function startServer() {
     await serveDriveThumbnail(res, session, grant.hostSessionId, grant.fileId);
   });
 
+  // Online subtitle search (keyless OpenSubtitles v3 mirror via Stremio addon)
+  const SUBTITLE_LANG_NAMES: Record<string, string> = {
+    eng: 'English',
+    en: 'English',
+    pol: 'Polish',
+    pl: 'Polish',
+    spa: 'Spanish',
+    es: 'Spanish',
+    fra: 'French',
+    fre: 'French',
+    fr: 'French',
+    deu: 'German',
+    ger: 'German',
+    de: 'German',
+    ita: 'Italian',
+    it: 'Italian',
+    por: 'Portuguese',
+    pt: 'Portuguese',
+    pob: 'Portuguese (BR)',
+    nld: 'Dutch',
+    dut: 'Dutch',
+    nl: 'Dutch',
+    rus: 'Russian',
+    ru: 'Russian',
+    ukr: 'Ukrainian',
+    uk: 'Ukrainian',
+    ces: 'Czech',
+    cze: 'Czech',
+    cs: 'Czech',
+    swe: 'Swedish',
+    sv: 'Swedish',
+    nor: 'Norwegian',
+    no: 'Norwegian',
+    dan: 'Danish',
+    da: 'Danish',
+    fin: 'Finnish',
+    fi: 'Finnish',
+    jpn: 'Japanese',
+    ja: 'Japanese',
+    kor: 'Korean',
+    ko: 'Korean',
+    zho: 'Chinese',
+    chi: 'Chinese',
+    zh: 'Chinese',
+    ara: 'Arabic',
+    ar: 'Arabic',
+    tur: 'Turkish',
+    tr: 'Turkish',
+  };
+
+  app.get('/api/subtitles/search', async (req: Request, res: Response) => {
+    const rawImdbId = typeof req.query.imdbId === 'string' ? req.query.imdbId.trim() : '';
+    if (!SEGMENTS_IMDB_RE.test(rawImdbId)) {
+      res.status(400).json({ error: 'Invalid IMDb identifier.' });
+      return;
+    }
+
+    const kind = req.query.kind === 'series' ? 'series' : 'movie';
+    const langFilter = typeof req.query.lang === 'string' ? req.query.lang.trim().toLowerCase() : '';
+    let upstreamUrl = `https://opensubtitles-v3.strem.io/subtitles/movie/${encodeURIComponent(rawImdbId)}.json`;
+
+    if (kind === 'series') {
+      const season = Number(req.query.season);
+      const episode = Number(req.query.episode);
+      if (
+        !Number.isInteger(season) ||
+        season < 1 ||
+        season > 500 ||
+        !Number.isInteger(episode) ||
+        episode < 1 ||
+        episode > 5000
+      ) {
+        res.status(400).json({ error: 'Valid season and episode numbers are required.' });
+        return;
+      }
+      upstreamUrl = `https://opensubtitles-v3.strem.io/subtitles/series/${encodeURIComponent(rawImdbId)}:${season}:${episode}.json`;
+    }
+
+    try {
+      const upstream = await fetch(upstreamUrl, {
+        headers: { Accept: 'application/json', 'User-Agent': 'Lumaire/1.0' },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!upstream.ok) {
+        res.json({ results: [] });
+        return;
+      }
+      const data = (await upstream.json()) as {
+        subtitles?: Array<{
+          id?: string;
+          lang?: string;
+          url?: string;
+          subtitleFileName?: string;
+          movieReleaseName?: string;
+        }>;
+      };
+      const rawList = Array.isArray(data.subtitles) ? data.subtitles : [];
+      const results = rawList
+        .filter((s) => typeof s.url === 'string' && s.url.startsWith('https://'))
+        .map((s) => {
+          const langCode = String(s.lang || 'und').trim().toLowerCase();
+          const languageName = SUBTITLE_LANG_NAMES[langCode] || langCode.toUpperCase();
+          return {
+            id: String(s.id || s.url),
+            lang: langCode,
+            languageName,
+            fileName: sanitizePlainText(s.subtitleFileName || s.movieReleaseName || `${languageName} subtitles`, 160),
+            url: String(s.url),
+          };
+        })
+        .filter((item) => {
+          if (!langFilter || langFilter === 'all') return true;
+          return (
+            item.lang === langFilter ||
+            item.lang.startsWith(langFilter) ||
+            item.languageName.toLowerCase().includes(langFilter)
+          );
+        })
+        .slice(0, 25);
+
+      res.setHeader('Cache-Control', 'private, max-age=1800');
+      res.json({ results });
+    } catch {
+      res.status(502).json({ error: 'Unable to search online subtitles.' });
+    }
+  });
+
+  app.get('/api/subtitles/fetch', async (req: Request, res: Response) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      res.status(400).json({ error: 'Invalid subtitle URL.' });
+      return;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (parsed.protocol !== 'https:' || (!host.endsWith('.strem.io') && host !== 'strem.io')) {
+      res.status(403).json({ error: 'Subtitle source host is not allowed.' });
+      return;
+    }
+
+    try {
+      const upstream = await fetch(parsed.toString(), {
+        headers: { 'User-Agent': 'Lumaire/1.0' },
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!upstream.ok) {
+        res.status(upstream.status).json({ error: 'Unable to download subtitle file.' });
+        return;
+      }
+      const vtt = srtToVtt(await upstream.text());
+      res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.send(vtt);
+    } catch {
+      res.status(502).json({ error: 'Failed to fetch subtitle file.' });
+    }
+  });
+
   // Cross-platform cloud sync REST API (/api/sync/v1/*)
   registerSyncApiRoutes(app, __dirname);
 
