@@ -1,5 +1,27 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
-  <rect width="512" height="512" rx="112" fill="#050505"/>
-  <rect x="16" y="16" width="480" height="480" rx="96" fill="none" stroke="#f2a93b" stroke-opacity="0.38" stroke-width="14"/>
-  <path d="M200 152l176 104-176 104V152z" fill="#f2a93b"/>
+  <defs>
+    <radialGradient id="aura" cx="48%" cy="48%" r="46%">
+      <stop offset="0%" stop-color="#f2a93b" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#f2a93b" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="beam" x1="25%" y1="15%" x2="72%" y2="88%">
+      <stop offset="0%" stop-color="#ba6212"/>
+      <stop offset="100%" stop-color="#f2a93b"/>
+    </linearGradient>
+    <linearGradient id="prism" x1="20%" y1="15%" x2="90%" y2="75%">
+      <stop offset="0%" stop-color="#ffe096"/>
+      <stop offset="100%" stop-color="#f29b2a"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="114" fill="#07070a"/>
+  <rect width="512" height="512" rx="114" fill="url(#aura)"/>
+  <rect x="14" y="14" width="484" height="484" rx="102" fill="none" stroke="#f2a93b" stroke-opacity="0.38" stroke-width="8"/>
+  <!-- Rear L / Cinema Beam -->
+  <path d="M142 144 Q142 118 166 131 L196 147 Q204 152 204 166 L204 300 Q204 314 218 322 L308 372 Q324 380 306 380 L168 380 Q142 380 142 354 Z" fill="url(#beam)"/>
+  <!-- Subtle dark separator for crisp depth -->
+  <path d="M190 162 Q190 134 216 149 L374 242 Q398 256 374 270 L216 363 Q190 378 190 350 Z" fill="none" stroke="#07070a" stroke-width="14" stroke-linejoin="round"/>
+  <!-- Primary Play Prism -->
+  <path d="M190 162 Q190 134 216 149 L374 242 Q398 256 374 270 L216 363 Q190 378 190 350 Z" fill="url(#prism)"/>
+  <!-- Optical specular light facet -->
+  <path d="M204 166 Q204 150 218 158 L368 248 Q380 256 364 256 L204 256 Z" fill="#fff8e2" fill-opacity="0.30"/>
 </svg>
