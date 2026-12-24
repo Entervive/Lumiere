@@ -70,22 +70,13 @@ A sleek, OLED-dark personal cloud cinema that turns your **Google Drive** folder
 ## Deployment to MyDevil
 
 Production is hosted at https://lumaire.entervive.pl using MyDevil's Node.js
-application and Passenger. The deployment builds the frontend and server locally,
-uploads them over SSH, installs the locked production dependencies on the host,
-and restarts the domain.
+application and Passenger. GitHub Actions builds and deploys every push to
+`main`, including edits made on GitHub. View deployment status in the
+repository's Actions tab. The workflow can also be started manually there.
+It uses the `MYDEVIL_SSH_KEY` Actions secret and a restricted SSH key that
+only accepts the deployment receiver installed on MyDevil.
 
-To enable deployment after each commit on `main` in a checkout:
-
-```bash
-npm install
-git config core.hooksPath .githooks
-```
-
-The hook requires an SSH key authorized on the hosting account. By default it
-uses `~/.ssh/lumaire_deploy`; set `LUMAIRE_SSH_KEY` to use another key.
-The key stays outside the repository. The hook deploys the committed snapshot,
-so uncommitted changes are excluded. A failed deployment does not undo the
-commit. Retry the committed version with:
+For a manual deployment of the local commit:
 
 ```bash
 bash scripts/deploy.sh

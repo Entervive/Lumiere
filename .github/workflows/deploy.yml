@@ -1,0 +1,35 @@
+name: Deploy Lumaire to MyDevil
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lumaire-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: npm run build:deploy
+      - name: Publish to MyDevil
+        env:
+          SSH_KEY: ${{ secrets.MYDEVIL_SSH_KEY }}
+        run: |
+          set -eu
+          umask 077
+          mkdir -p "$HOME/.ssh" /tmp/lumaire-payload/public
+          printf '%s\n' "$SSH_KEY" > "$HOME/.ssh/lumaire_ci"
+          cp -R dist /tmp/lumaire-payload/dist
+          cp server-prod.mjs deploy/app.js deploy/package.json deploy/package-lock.json /tmp/lumaire-payload/
+          tar -C /tmp/lumaire-payload -cf - . | ssh -i "$HOME/.ssh/lumaire_ci" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=deploy/mydevil_known_hosts entervive@s92.mydevil.net
