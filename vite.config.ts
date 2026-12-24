@@ -33,6 +33,21 @@ export default defineConfig(() => {
     optimizeDeps: {
       include: ['react', 'react-dom', 'react-dom/client', 'lucide-react'],
     },
+    build: {
+      chunkSizeWarningLimit: 700,
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              { name: 'vendor-react', test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/ },
+              { name: 'vendor-firebase', test: /node_modules[\\/](firebase|@firebase)[\\/]/ },
+              { name: 'vendor-hls', test: /node_modules[\\/]hls\.js[\\/]/ },
+              { name: 'vendor-icons', test: /node_modules[\\/]lucide-react[\\/]/ },
+            ],
+          },
+        },
+      },
+    },
     resolve: {
       dedupe: ['react', 'react-dom'],
       alias: {

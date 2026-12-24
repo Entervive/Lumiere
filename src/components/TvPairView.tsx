@@ -3,7 +3,9 @@ import { ArrowLeft, CheckCircle2, ShieldCheck, Tv } from 'lucide-react';
 import { getAccessToken, getCurrentIdToken, googleSignIn } from '../services/auth';
 import { GoogleSignInButton } from './GoogleSignInButton';
 
-const HERO_BACKDROP = '/src/assets/images/cinema_connect_hero_1797840438164.jpg';
+import heroBackdrop from '../assets/images/cinema_connect_hero_1797840438164.webp';
+
+const HERO_BACKDROP = heroBackdrop;
 
 interface TvCodeInfo {
   valid: boolean;

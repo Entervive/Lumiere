@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
 import { ArrowRight, Download, Lock, MonitorPlay, Smartphone, Tv, Users } from 'lucide-react';
-import heroBackdrop from '../assets/images/cinema_connect_hero_1797840438164.jpg';
-import archiveShelfImg from '../assets/images/landing_archive_shelf_1797844833034.jpg';
-import watchTogetherImg from '../assets/images/landing_watch_together_1797844830909.jpg';
-import playbackLensImg from '../assets/images/landing_playback_lens_1797844832688.jpg';
+import heroBackdrop from '../assets/images/cinema_connect_hero_1797840438164.webp';
+import archiveShelfImg from '../assets/images/landing_archive_shelf_1797844833034.webp';
+import watchTogetherImg from '../assets/images/landing_watch_together_1797844830909.webp';
+import playbackLensImg from '../assets/images/landing_playback_lens_1797844832688.webp';
 import { GoogleSignInButton } from './GoogleSignInButton';
 
 type OpenSourceTab = 'local' | 'url' | 'room';
@@ -20,11 +20,13 @@ function ImageWithFallback({
   alt,
   className,
   fallbackClassName,
+  priority = false,
 }: {
   src: string;
   alt: string;
   className: string;
   fallbackClassName: string;
+  priority?: boolean;
 }) {
   const [failed, setFailed] = useState(false);
 
@@ -36,6 +38,11 @@ function ImageWithFallback({
     <img
       src={src}
       alt={alt}
+      width={1376}
+      height={768}
+      decoding="async"
+      loading={priority ? 'eager' : 'lazy'}
+      fetchPriority={priority ? 'high' : 'auto'}
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
       className={className}
@@ -182,6 +189,7 @@ export function SignedOutLanding({
               alt="Dark private screening room illuminated by a warm amber projector beam"
               className="w-full h-full object-cover object-center opacity-75"
               fallbackClassName="w-full h-full bg-[radial-gradient(ellipse_at_75%_28%,rgba(242,169,59,0.22),transparent_55%),linear-gradient(135deg,#050505_0%,#111114_100%)]"
+              priority
             />
             <div className="absolute inset-0 bg-gradient-to-r from-[#050505] via-[#050505]/84 to-[#050505]/28" />
             <div className="absolute inset-0 bg-gradient-to-t from-[#050505] via-transparent to-[#050505]/60" />

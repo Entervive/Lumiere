@@ -2,7 +2,9 @@ import { useState } from 'react';
 import { ArrowLeft, Play, Users } from 'lucide-react';
 import { PublicRoomResponse } from '../services/rooms';
 
-const HERO_BACKDROP = '/src/assets/images/cinema_connect_hero_1797840438164.jpg';
+import heroBackdrop from '../assets/images/cinema_connect_hero_1797840438164.webp';
+
+const HERO_BACKDROP = heroBackdrop;
 
 interface GuestJoinViewProps {
   room: PublicRoomResponse | null;

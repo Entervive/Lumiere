@@ -1,5 +1,6 @@
 import express, { Request, Response } from 'express';
 import http from 'http';
+import zlib from 'zlib';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
@@ -2461,7 +2462,70 @@ async function startServer() {
     const indexFile = path.join(distDir, 'index.html');
     const cachedIndexHtml = fs.existsSync(indexFile) ? fs.readFileSync(indexFile, 'utf8') : null;
 
-    app.use(express.static(distDir, { index: false }));
+    // Lightweight built-in gzip/brotli compression for HTML, CSS, JS, JSON, SVG (never touches media streams)
+    const COMPRESSIBLE_CT_RE = /^(text\/|application\/(javascript|json|xml|manifest\+json)|image\/svg\+xml)/i;
+    const compressResponse = (req: Request, res: Response, body: Buffer, contentType: string) => {
+      if (body.length < 1024 || !COMPRESSIBLE_CT_RE.test(contentType)) {
+        res.setHeader('Content-Type', contentType);
+        res.send(body);
+        return;
+      }
+      const accept = String(req.headers['accept-encoding'] || '');
+      res.setHeader('Content-Type', contentType);
+      res.vary('Accept-Encoding');
+      if (accept.includes('br')) {
+        res.setHeader('Content-Encoding', 'br');
+        res.send(zlib.brotliCompressSync(body, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } }));
+      } else if (accept.includes('gzip')) {
+        res.setHeader('Content-Encoding', 'gzip');
+        res.send(zlib.gzipSync(body, { level: 6 }));
+      } else {
+        res.send(body);
+      }
+    };
+
+    const STATIC_CT_MAP: Record<string, string> = {
+      '.js': 'application/javascript; charset=utf-8',
+      '.mjs': 'application/javascript; charset=utf-8',
+      '.css': 'text/css; charset=utf-8',
+      '.svg': 'image/svg+xml; charset=utf-8',
+      '.json': 'application/json; charset=utf-8',
+      '.xml': 'application/xml; charset=utf-8',
+      '.txt': 'text/plain; charset=utf-8',
+    };
+
+    // Serve pre-compressed JS/CSS/SVG assets with immutable caching for hashed /assets/* files
+    app.get(/^\/assets\/.+/, (req: Request, res: Response, next) => {
+      const ext = path.extname(req.path).toLowerCase();
+      const ct = STATIC_CT_MAP[ext];
+      if (!ct) {
+        next();
+        return;
+      }
+      const filePath = path.join(distDir, req.path);
+      if (!filePath.startsWith(distDir + path.sep) || !fs.existsSync(filePath)) {
+        next();
+        return;
+      }
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      compressResponse(req, res, fs.readFileSync(filePath), ct);
+    });
+
+    app.use(
+      express.static(distDir, {
+        index: false,
+        setHeaders: (res, filePath) => {
+          const normalized = filePath.replace(/\\/g, '/');
+          if (normalized.includes('/assets/')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (/\.(webp|jpg|jpeg|png|svg|ico|woff2?)$/i.test(normalized)) {
+            res.setHeader('Cache-Control', 'public, max-age=2592000');
+          } else if (/\.html$/i.test(normalized)) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('*', (req: Request, res: Response) => {
       if (!cachedIndexHtml) {
         res.status(404).send('Build output not found.');
@@ -2473,8 +2537,9 @@ async function startServer() {
       if (spec.robots.startsWith('noindex')) {
         res.setHeader('X-Robots-Tag', 'noindex, nofollow');
       }
-      res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.send(injectRouteSeoHtml(cachedIndexHtml, spec));
+      res.setHeader('Cache-Control', 'no-cache');
+      const htmlBuf = Buffer.from(injectRouteSeoHtml(cachedIndexHtml, spec), 'utf8');
+      compressResponse(req, res, htmlBuf, 'text/html; charset=utf-8');
     });
   }
 

@@ -74,7 +74,9 @@ import { QuickSearchModal } from './components/QuickSearchModal';
 import { LegalDoc, LegalLang, LegalPage } from './components/LegalPage';
 import { Toast, ToastMessage } from './components/Toast';
 
-const EMPTY_REEL_ART = '/src/assets/images/library_empty_reel_1797840438798.jpg';
+import emptyReelArt from './assets/images/library_empty_reel_1797840438798.webp';
+
+const EMPTY_REEL_ART = emptyReelArt;
 
 interface ActivePlayback {
   item?: LibraryItem;
