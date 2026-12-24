@@ -67,26 +67,6 @@ A sleek, OLED-dark personal cloud cinema that turns your **Google Drive** folder
 
 ---
 
-## Deployment to MyDevil
-
-Production is hosted at https://lumaire.entervive.pl using MyDevil's Node.js
-application and Passenger. GitHub Actions builds and deploys every push to
-`main`, including edits made on GitHub. View deployment status in the
-repository's Actions tab. The workflow can also be started manually there.
-It uses the `MYDEVIL_SSH_KEY` Actions secret and a restricted SSH key that
-only accepts the deployment receiver installed on MyDevil.
-
-For a manual deployment of the local commit:
-
-```bash
-bash scripts/deploy.sh
-```
-
-`npm run deploy` explicitly publishes the current working tree, including
-uncommitted source changes. The host needs Node.js 22, npm, rsync, and the
-`devil` CLI. The deployment preserves the live `.env`, `.cache`, and `tmp`
-directories. Firebase must authorize `lumaire.entervive.pl` for Google sign-in.
-
 ## Cross-Platform Sync REST API (`/api/sync/v1/*`)
 
 Lumaire syncs watch progress, episode and series resume state, collections, Dimensions tags, connected Drive folders, IMDb matches, and playback preferences to **Firebase Firestore** (owner-isolated under `/users/{uid}/...`, runs fully on the free Spark tier).
