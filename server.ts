@@ -8,6 +8,7 @@ import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { WebSocketServer, WebSocket } from 'ws';
+import { registerSyncApiRoutes } from './serverSyncApi.ts';
 
 dotenv.config();
 
@@ -24,8 +25,11 @@ const ROOM_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const EMPTY_ROOM_GRACE_MS = 15 * 60 * 1000; // 15 minutes
 const THUMB_META_TTL_MS = 15 * 60 * 1000; // 15 minutes
 const INTERNAL_NONCE_TTL_MS = 3 * 60 * 60 * 1000;
+const CAST_TOKEN_RE = /^[A-Za-z0-9_-]{24,64}$/;
+const CAST_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const MAX_SESSIONS = 200;
 const MAX_ROOMS = 100;
+const MAX_CAST_GRANTS = 100;
 const MAX_CHAT_HISTORY = 100;
 
 const ALLOWED_REACTIONS = new Set(['👏', '😂', '😮', '❤️', '🔥', '😢']);
@@ -42,6 +46,26 @@ interface MediaSession {
 interface InternalStreamGrant {
   accessToken: string;
   fileId: string;
+  expiresAt: number;
+}
+
+interface CastGrantSubtitle {
+  id: string;
+  name: string;
+  language: string;
+  format: 'srt' | 'vtt';
+}
+
+interface CastGrant {
+  token: string;
+  hostSessionId: string;
+  fileId: string;
+  title: string;
+  subtitleLabel?: string;
+  mimeType?: string;
+  hasThumbnail: boolean;
+  subtitles: CastGrantSubtitle[];
+  createdAt: number;
   expiresAt: number;
 }
 
@@ -119,6 +143,7 @@ interface ProbeInfo {
 
 const sessions = new Map<string, MediaSession>();
 const internalGrants = new Map<string, InternalStreamGrant>();
+const castGrants = new Map<string, CastGrant>();
 const rooms = new Map<string, WatchRoom>();
 
 function generateRoomCode(): string {
@@ -284,6 +309,11 @@ setInterval(() => {
   for (const [nonce, grant] of internalGrants.entries()) {
     if (grant.expiresAt <= now) internalGrants.delete(nonce);
   }
+  for (const [token, grant] of castGrants.entries()) {
+    if (grant.expiresAt <= now || !getValidSession(grant.hostSessionId)) {
+      castGrants.delete(token);
+    }
+  }
   for (const [roomId, room] of rooms.entries()) {
     if (room.expiresAt <= now) {
       closeRoom(roomId, 'This Watch Together room has expired.');
@@ -292,6 +322,31 @@ setInterval(() => {
     }
   }
 }, 5 * 60 * 1000).unref?.();
+
+function setCastCorsHeaders(res: Response) {
+  // Opaque, short-lived, single-file cast tokens carry no browser cookies or auth headers.
+  // Cast receivers fetch media cross-origin from device origins (e.g., gstatic.com).
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges, Content-Type');
+}
+
+function resolveCastGrant(token: string): { grant: CastGrant; session: MediaSession } | null {
+  if (!token || !CAST_TOKEN_RE.test(token)) return null;
+  const grant = castGrants.get(token);
+  if (!grant) return null;
+  if (grant.expiresAt <= Date.now()) {
+    castGrants.delete(token);
+    return null;
+  }
+  const session = getValidSession(grant.hostSessionId);
+  if (!session) {
+    castGrants.delete(token);
+    return null;
+  }
+  return { grant, session };
+}
 
 async function proxyDriveDirectStream(
   req: Request,
@@ -623,6 +678,11 @@ async function startServer() {
           closeRoom(roomId, 'The host signed out.');
         }
       }
+      for (const [token, grant] of castGrants.entries()) {
+        if (grant.hostSessionId === sessionId) {
+          castGrants.delete(token);
+        }
+      }
     }
     res.status(204).end();
   });
@@ -728,10 +788,12 @@ async function startServer() {
   const POSTER_CACHE_DIR = path.join(CACHE_ROOT, 'posters');
   const META_CACHE_DIR = path.join(CACHE_ROOT, 'metadata');
   const FRAME_CACHE_DIR = path.join(CACHE_ROOT, 'frames');
+  const SEGMENTS_CACHE_DIR = path.join(CACHE_ROOT, 'segments');
   try {
     fs.mkdirSync(POSTER_CACHE_DIR, { recursive: true });
     fs.mkdirSync(META_CACHE_DIR, { recursive: true });
     fs.mkdirSync(FRAME_CACHE_DIR, { recursive: true });
+    fs.mkdirSync(SEGMENTS_CACHE_DIR, { recursive: true });
   } catch {
     // ignore if read-only fs
   }
@@ -1177,7 +1239,7 @@ async function startServer() {
       ? `imdb:${imdbIdParam}:${kind}`
       : `${kind}:${titleRaw.toLowerCase()}:${year || ''}`;
     const cached = readMetaDiskCache(cacheKey);
-    if (cached) {
+    if (cached && (kind !== 'series' || cached.data.bannerChecked)) {
       res.json(cached.data);
       return;
     }
@@ -1185,6 +1247,8 @@ async function startServer() {
     let imdbId = imdbIdParam;
     let posterUrl: string | undefined;
     let backdropUrl: string | undefined;
+    let hasWideBackdrop = false;
+    let bannerChecked = false;
     let overview = '';
     let cast = '';
     let genres: string[] = [];
@@ -1205,7 +1269,12 @@ async function startServer() {
         imdbId = exact.id;
         if (exact.i?.imageUrl) {
           posterUrl = resizeImdbImage(exact.i.imageUrl, 600);
-          backdropUrl = resizeImdbImage(exact.i.imageUrl, 1280);
+          if (exact.i.width && exact.i.height && exact.i.width / exact.i.height >= 1.25) {
+            backdropUrl = resizeImdbImage(exact.i.imageUrl, 1600);
+            hasWideBackdrop = true;
+          } else {
+            backdropUrl = resizeImdbImage(exact.i.imageUrl, 1280);
+          }
         }
         if (exact.s) cast = exact.s;
         if (exact.y) matchedYear = exact.y;
@@ -1259,7 +1328,16 @@ async function startServer() {
       if (bestItem && bestScore >= 4 && bestItem.i?.imageUrl) {
         imdbId = bestItem.id;
         posterUrl = resizeImdbImage(bestItem.i.imageUrl, 600);
-        backdropUrl = resizeImdbImage(bestItem.i.imageUrl, 1280);
+        if (
+          bestItem.i.width &&
+          bestItem.i.height &&
+          bestItem.i.width / bestItem.i.height >= 1.25
+        ) {
+          backdropUrl = resizeImdbImage(bestItem.i.imageUrl, 1600);
+          hasWideBackdrop = true;
+        } else {
+          backdropUrl = resizeImdbImage(bestItem.i.imageUrl, 1280);
+        }
         if (bestItem.s) cast = bestItem.s;
         if (bestItem.y && !matchedYear) matchedYear = bestItem.y;
         if (bestItem.l) matchedTitle = bestItem.l;
@@ -1307,12 +1385,53 @@ async function startServer() {
           }
           if (!matchedTitle && tv.name) matchedTitle = tv.name;
 
-          // Fetch official episode titles & landscape stills (capped sensibly)
+          // Fetch official widescreen backgrounds, episode titles & landscape stills
           if (tv.id) {
-            try {
-              const epRes = await fetch(`https://api.tvmaze.com/shows/${tv.id}/episodes`);
-              if (epRes.ok) {
-                const rawEps = (await epRes.json()) as Array<{
+            bannerChecked = true;
+            const [epFetchResult, imgFetchResult] = await Promise.allSettled([
+              fetch(`https://api.tvmaze.com/shows/${tv.id}/episodes`),
+              fetch(`https://api.tvmaze.com/shows/${tv.id}/images`),
+            ]);
+
+            if (imgFetchResult.status === 'fulfilled' && imgFetchResult.value.ok) {
+              try {
+                const rawImgs = (await imgFetchResult.value.json()) as Array<{
+                  type?: string;
+                  main?: boolean;
+                  resolutions?: {
+                    original?: { url?: string; width?: number; height?: number };
+                  };
+                }>;
+                const backgrounds = rawImgs
+                  .filter((img) => {
+                    const orig = img.resolutions?.original;
+                    if (img.type !== 'background' || !orig?.url) return false;
+                    if (orig.width && orig.height && orig.width / orig.height < 1.35) return false;
+                    return true;
+                  })
+                  .sort((a, b) => {
+                    const wa = a.resolutions?.original?.width || 0;
+                    const wb = b.resolutions?.original?.width || 0;
+                    // Prefer crisp 1080p–2K widescreen (fast load) over massive 4K files, then main
+                    const scoreA = wa >= 1200 && wa <= 2560 ? 3 : wa > 2560 ? 2 : 1;
+                    const scoreB = wb >= 1200 && wb <= 2560 ? 3 : wb > 2560 ? 2 : 1;
+                    if (scoreA !== scoreB) return scoreB - scoreA;
+                    if (Boolean(a.main) !== Boolean(b.main)) return a.main ? -1 : 1;
+                    return wb - wa;
+                  });
+                const chosenBg = backgrounds[0]?.resolutions?.original?.url;
+                if (chosenBg) {
+                  backdropUrl = chosenBg;
+                  hasWideBackdrop = true;
+                }
+              } catch {
+                // ignore image parse error
+              }
+            }
+
+            if (epFetchResult.status === 'fulfilled' && epFetchResult.value.ok) {
+              try {
+                const rawEps = (await epFetchResult.value.json()) as Array<{
                   season?: number;
                   number?: number;
                   name?: string;
@@ -1331,9 +1450,9 @@ async function startServer() {
                   };
                 }
                 if (Object.keys(map).length > 0) episodes = map;
+              } catch {
+                // ignore episode fetch error
               }
-            } catch {
-              // ignore episode fetch error
             }
           }
         }
@@ -1393,6 +1512,8 @@ async function startServer() {
       year: matchedYear,
       posterUrl: wrapAllowedMetaProxy(posterUrl),
       backdropUrl: wrapAllowedMetaProxy(backdropUrl || posterUrl),
+      hasWideBackdrop,
+      bannerChecked,
       overview,
       cast,
       genres,
@@ -1403,6 +1524,231 @@ async function startServer() {
     writeMetaDiskCache(cacheKey, result);
     res.json(result);
   });
+
+  // === Smart Skip Markers API (IntroDB + TheIntroDB) ===
+  const SEGMENTS_IMDB_RE = /^tt[0-9]{4,12}$/;
+  const SEGMENTS_HIT_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
+  const SEGMENTS_MISS_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+  const segmentsMemCache = new Map<string, { data: Record<string, unknown>; cachedAt: number }>();
+
+  interface NormalizedSegmentRange {
+    startSec: number;
+    endSec: number | null;
+    source: 'introdb' | 'theintrodb';
+    confidence?: number;
+  }
+
+  const normalizeIntroDbRange = (raw: unknown): NormalizedSegmentRange | null => {
+    if (!raw || typeof raw !== 'object') return null;
+    const obj = raw as Record<string, unknown>;
+    const startSec =
+      typeof obj.start_sec === 'number' && Number.isFinite(obj.start_sec)
+        ? obj.start_sec
+        : typeof obj.start_ms === 'number' && Number.isFinite(obj.start_ms)
+        ? obj.start_ms / 1000
+        : NaN;
+    const rawEndSec =
+      typeof obj.end_sec === 'number' && Number.isFinite(obj.end_sec)
+        ? obj.end_sec
+        : typeof obj.end_ms === 'number' && Number.isFinite(obj.end_ms)
+        ? obj.end_ms / 1000
+        : obj.end_sec === null || obj.end_ms === null
+        ? null
+        : NaN;
+    if (!Number.isFinite(startSec) || startSec < 0) return null;
+    if (rawEndSec !== null && (!Number.isFinite(rawEndSec) || rawEndSec <= startSec + 1)) return null;
+    const confidence =
+      typeof obj.confidence === 'number' && Number.isFinite(obj.confidence)
+        ? obj.confidence
+        : undefined;
+    return {
+      startSec: Math.round(startSec * 100) / 100,
+      endSec: rawEndSec === null ? null : Math.round(rawEndSec * 100) / 100,
+      source: 'introdb',
+      confidence,
+    };
+  };
+
+  const normalizeTheIntroDbRange = (arr: unknown): NormalizedSegmentRange | null => {
+    if (!Array.isArray(arr) || arr.length === 0) return null;
+    const first = arr[0];
+    if (!first || typeof first !== 'object') return null;
+    const obj = first as Record<string, unknown>;
+    if (typeof obj.start_ms !== 'number' || !Number.isFinite(obj.start_ms) || obj.start_ms < 0) {
+      return null;
+    }
+    const startSec = obj.start_ms / 1000;
+    const endSec =
+      obj.end_ms === null || obj.end_ms === undefined
+        ? null
+        : typeof obj.end_ms === 'number' && Number.isFinite(obj.end_ms)
+        ? obj.end_ms / 1000
+        : NaN;
+    if (endSec !== null && (!Number.isFinite(endSec) || endSec <= startSec + 1)) return null;
+    return {
+      startSec: Math.round(startSec * 100) / 100,
+      endSec: endSec === null ? null : Math.round(endSec * 100) / 100,
+      source: 'theintrodb',
+    };
+  };
+
+  const pickBestSegment = (
+    introDbSeg: NormalizedSegmentRange | null,
+    theIntroDbSeg: NormalizedSegmentRange | null
+  ): NormalizedSegmentRange | null => {
+    if (introDbSeg && theIntroDbSeg) {
+      return (introDbSeg.confidence ?? 0) >= 0.6 ? introDbSeg : theIntroDbSeg;
+    }
+    return introDbSeg || theIntroDbSeg || null;
+  };
+
+  const readSegmentsCache = (cacheKey: string): Record<string, unknown> | null => {
+    const now = Date.now();
+    const mem = segmentsMemCache.get(cacheKey);
+    if (mem) {
+      const ttl = (mem.data as { found?: boolean }).found ? SEGMENTS_HIT_TTL_MS : SEGMENTS_MISS_TTL_MS;
+      if (now - mem.cachedAt < ttl) return mem.data;
+      segmentsMemCache.delete(cacheKey);
+    }
+    try {
+      const fp = resolveConfinedPath(SEGMENTS_CACHE_DIR, `${hashCacheKey(cacheKey)}.json`);
+      if (!fp || !fs.existsSync(fp)) return null;
+      const parsed = JSON.parse(fs.readFileSync(fp, 'utf8')) as {
+        data?: Record<string, unknown>;
+        cachedAt?: number;
+      };
+      if (!parsed.data || typeof parsed.cachedAt !== 'number') return null;
+      const ttl = (parsed.data as { found?: boolean }).found ? SEGMENTS_HIT_TTL_MS : SEGMENTS_MISS_TTL_MS;
+      if (now - parsed.cachedAt >= ttl) return null;
+      segmentsMemCache.set(cacheKey, { data: parsed.data, cachedAt: parsed.cachedAt });
+      return parsed.data;
+    } catch {
+      return null;
+    }
+  };
+
+  const writeSegmentsCache = (cacheKey: string, data: Record<string, unknown>) => {
+    const entry = { data, cachedAt: Date.now() };
+    if (segmentsMemCache.size >= 500) {
+      const oldest = segmentsMemCache.keys().next().value;
+      if (oldest) segmentsMemCache.delete(oldest);
+    }
+    segmentsMemCache.set(cacheKey, entry);
+    try {
+      const fp = resolveConfinedPath(SEGMENTS_CACHE_DIR, `${hashCacheKey(cacheKey)}.json`);
+      if (!fp) return;
+      fs.writeFileSync(fp, JSON.stringify(entry), 'utf8');
+      pruneCacheDir(SEGMENTS_CACHE_DIR, 1000, 20 * 1024 * 1024);
+    } catch {
+      // ignore disk write errors
+    }
+  };
+
+  app.get('/api/segments/lookup', async (req: Request, res: Response) => {
+    const rawImdbId = typeof req.query.imdbId === 'string' ? req.query.imdbId.trim() : '';
+    if (!SEGMENTS_IMDB_RE.test(rawImdbId)) {
+      res.status(400).json({ error: 'Invalid IMDb identifier.' });
+      return;
+    }
+
+    const isMovie = req.query.isMovie === 'true' || req.query.isMovie === '1';
+    let season: number | undefined;
+    let episode: number | undefined;
+
+    if (!isMovie) {
+      const sRaw = Number(req.query.season);
+      const eRaw = Number(req.query.episode);
+      if (
+        !Number.isInteger(sRaw) ||
+        sRaw < 1 ||
+        sRaw > 500 ||
+        !Number.isInteger(eRaw) ||
+        eRaw < 1 ||
+        eRaw > 5000
+      ) {
+        res.status(400).json({ error: 'Valid season and episode numbers are required.' });
+        return;
+      }
+      season = sRaw;
+      episode = eRaw;
+    }
+
+    const cacheKey = isMovie
+      ? `segments:movie:${rawImdbId}`
+      : `segments:ep:${rawImdbId}:s${season}:e${episode}`;
+
+    const cached = readSegmentsCache(cacheKey);
+    if (cached) {
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.json(cached);
+      return;
+    }
+
+    const introDbUrl = isMovie
+      ? `https://api.introdb.app/segments?imdb_id=${encodeURIComponent(rawImdbId)}&is_movie=true`
+      : `https://api.introdb.app/segments?imdb_id=${encodeURIComponent(rawImdbId)}&season=${season}&episode=${episode}`;
+
+    const theIntroDbUrl = isMovie
+      ? `https://api.theintrodb.org/v4/media?imdb_id=${encodeURIComponent(rawImdbId)}`
+      : `https://api.theintrodb.org/v4/media?imdb_id=${encodeURIComponent(rawImdbId)}&season=${season}&episode=${episode}`;
+
+    const fetchUpstreamJson = async (url: string): Promise<Record<string, unknown> | null> => {
+      try {
+        const upstream = await fetch(url, {
+          headers: { Accept: 'application/json', 'User-Agent': 'Lumaire/1.0' },
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!upstream.ok) return null;
+        const json = await upstream.json();
+        return json && typeof json === 'object' ? (json as Record<string, unknown>) : null;
+      } catch {
+        return null;
+      }
+    };
+
+    const [introDbData, theIntroDbData] = await Promise.all([
+      fetchUpstreamJson(introDbUrl),
+      fetchUpstreamJson(theIntroDbUrl),
+    ]);
+
+    const introDbIntro = introDbData ? normalizeIntroDbRange(introDbData.intro) : null;
+    const introDbRecap = introDbData ? normalizeIntroDbRange(introDbData.recap) : null;
+    const introDbOutro = introDbData ? normalizeIntroDbRange(introDbData.outro) : null;
+    const introDbPostCredits = introDbData ? normalizeIntroDbRange(introDbData.post_credits) : null;
+
+    const theIntroDbIntro = theIntroDbData ? normalizeTheIntroDbRange(theIntroDbData.intro) : null;
+    const theIntroDbRecap = theIntroDbData ? normalizeTheIntroDbRange(theIntroDbData.recap) : null;
+    const theIntroDbCredits = theIntroDbData ? normalizeTheIntroDbRange(theIntroDbData.credits) : null;
+
+    // Note: Do NOT let IntroDB's `no_intro` suppress a verified TheIntroDB segment.
+    const intro = pickBestSegment(introDbIntro, theIntroDbIntro);
+    const recap = pickBestSegment(introDbRecap, theIntroDbRecap);
+    const outro = pickBestSegment(introDbOutro, theIntroDbCredits);
+    const postCredits = introDbPostCredits;
+
+    const sourceSet = new Set<'introdb' | 'theintrodb'>();
+    [intro, recap, outro, postCredits].forEach((seg) => {
+      if (seg) sourceSet.add(seg.source);
+    });
+
+    const payload: Record<string, unknown> = {
+      imdbId: rawImdbId,
+      mediaType: isMovie ? 'movie' : 'episode',
+      ...(isMovie ? {} : { season, episode }),
+      intro: intro || undefined,
+      recap: recap || undefined,
+      outro: outro || undefined,
+      postCredits: postCredits || undefined,
+      sources: Array.from(sourceSet),
+      found: Boolean(intro || recap || outro || postCredits),
+      fetchedAt: Date.now(),
+    };
+
+    writeSegmentsCache(cacheKey, payload);
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.json(payload);
+  });
+
 
   // Allowlisted poster download endpoint (streams IMDb/TVMaze/Wikipedia image as attachment)
   app.get('/api/metadata/download', async (req: Request, res: Response) => {
@@ -1789,6 +2135,231 @@ async function startServer() {
       res.status(502).end();
     }
   });
+
+  // ===== Chromecast & AirPlay revocable cast grants =====
+
+  app.post('/api/cast/token', (req: Request, res: Response) => {
+    const body = (req.body || {}) as {
+      sessionId?: unknown;
+      fileId?: unknown;
+      roomId?: unknown;
+      title?: unknown;
+      subtitleLabel?: unknown;
+      mimeType?: unknown;
+      hasThumbnail?: unknown;
+      subtitles?: Array<{ id?: unknown; name?: unknown; language?: unknown; format?: unknown }>;
+    };
+
+    let hostSessionId = '';
+    let fileId = '';
+    let title = 'Now Playing';
+    let subtitleLabel: string | undefined;
+    let mimeType: string | undefined;
+    let hasThumbnail = false;
+    let subtitles: CastGrantSubtitle[] = [];
+
+    if (typeof body.roomId === 'string' && body.roomId.trim()) {
+      const roomId = body.roomId.trim().toUpperCase();
+      if (!ROOM_ID_RE.test(roomId)) {
+        res.status(400).json({ error: 'Invalid room code.' });
+        return;
+      }
+      const room = rooms.get(roomId);
+      if (
+        !room ||
+        room.expiresAt <= Date.now() ||
+        room.media.sourceKind !== 'drive' ||
+        !room.media.fileId ||
+        !room.hostSessionId
+      ) {
+        res.status(404).json({ error: 'Room stream is no longer available for casting.' });
+        return;
+      }
+      if (!getValidSession(room.hostSessionId)) {
+        res.status(401).json({ error: 'The host’s Google Drive session has expired.' });
+        return;
+      }
+      hostSessionId = room.hostSessionId;
+      fileId = room.media.fileId;
+      title = room.media.title;
+      subtitleLabel = room.media.subtitleLabel;
+      mimeType = room.media.mimeType;
+      hasThumbnail = Boolean(room.media.hasThumbnail);
+      subtitles = room.media.subtitles.map((s) => ({
+        id: s.id,
+        name: s.name,
+        language: s.language,
+        format: s.format,
+      }));
+    } else {
+      const sid = typeof body.sessionId === 'string' ? body.sessionId : '';
+      if (!getValidSession(sid)) {
+        res.status(401).json({ error: 'Google Drive session expired. Please reconnect to cast.' });
+        return;
+      }
+      if (typeof body.fileId !== 'string' || !DRIVE_FILE_ID_RE.test(body.fileId)) {
+        res.status(400).json({ error: 'Invalid file identifier.' });
+        return;
+      }
+      hostSessionId = sid;
+      fileId = body.fileId;
+      title = sanitizePlainText(body.title, 140) || 'Now Playing';
+      subtitleLabel = sanitizePlainText(body.subtitleLabel, 140) || undefined;
+      mimeType = sanitizePlainText(body.mimeType, 80) || undefined;
+      hasThumbnail = Boolean(body.hasThumbnail);
+      subtitles = Array.isArray(body.subtitles)
+        ? body.subtitles
+            .filter(
+              (s): s is { id: string; name?: string; language?: string; format?: string } =>
+                typeof s?.id === 'string' && DRIVE_FILE_ID_RE.test(s.id)
+            )
+            .slice(0, 12)
+            .map((s) => ({
+              id: s.id,
+              name: sanitizePlainText(s.name, 120) || 'Subtitles',
+              language: sanitizePlainText(s.language, 40) || 'Subtitles',
+              format: s.format === 'vtt' ? 'vtt' : 'srt',
+            }))
+        : [];
+    }
+
+    if (castGrants.size >= MAX_CAST_GRANTS) {
+      const oldestKey = castGrants.keys().next().value;
+      if (oldestKey) castGrants.delete(oldestKey);
+    }
+
+    const token = crypto.randomBytes(24).toString('base64url');
+    const now = Date.now();
+    const grant: CastGrant = {
+      token,
+      hostSessionId,
+      fileId,
+      title,
+      subtitleLabel,
+      mimeType,
+      hasThumbnail,
+      subtitles,
+      createdAt: now,
+      expiresAt: now + CAST_TTL_MS,
+    };
+    castGrants.set(token, grant);
+
+    res.status(201).json({
+      token,
+      expiresAt: grant.expiresAt,
+      streamUrl: `/api/cast/stream/${token}`,
+      audioRemuxUrl: `/api/cast/transcode/${token}?mode=audio-remux`,
+      transcodeUrl: `/api/cast/transcode/${token}?mode=transcode`,
+      thumbUrl: hasThumbnail ? `/api/cast/thumb/${token}` : undefined,
+      subtitles: subtitles.map((s) => ({
+        id: s.id,
+        name: s.name,
+        language: s.language,
+        format: s.format,
+        url: `/api/cast/subtitle/${token}/${encodeURIComponent(s.id)}`,
+      })),
+    });
+  });
+
+  app.delete('/api/cast/token/:token', (req: Request, res: Response) => {
+    const { token } = req.params;
+    if (token && CAST_TOKEN_RE.test(token)) {
+      castGrants.delete(token);
+    }
+    res.status(204).end();
+  });
+
+  app.options('/api/cast/stream/:token', (_req: Request, res: Response) => {
+    setCastCorsHeaders(res);
+    res.status(204).end();
+  });
+
+  app.get('/api/cast/stream/:token', async (req: Request, res: Response) => {
+    setCastCorsHeaders(res);
+    const resolved = resolveCastGrant(req.params.token);
+    if (!resolved) {
+      res.status(404).json({ error: 'Cast stream expired or stopped.' });
+      return;
+    }
+    const { grant, session } = resolved;
+    await proxyDriveDirectStream(req, res, session.accessToken, grant.fileId, () => {
+      castGrants.delete(grant.token);
+      sessions.delete(grant.hostSessionId);
+    });
+  });
+
+  app.options('/api/cast/transcode/:token', (_req: Request, res: Response) => {
+    setCastCorsHeaders(res);
+    res.status(204).end();
+  });
+
+  app.get('/api/cast/transcode/:token', (req: Request, res: Response) => {
+    setCastCorsHeaders(res);
+    const resolved = resolveCastGrant(req.params.token);
+    if (!resolved) {
+      res.status(404).json({ error: 'Cast stream expired or stopped.' });
+      return;
+    }
+    const { grant, session } = resolved;
+    const modeParam = req.query.mode === 'audio-remux' ? 'audio-remux' : 'transcode';
+    streamFfmpegTranscode(req, res, session.accessToken, grant.fileId, modeParam, req.query.start);
+  });
+
+  app.options('/api/cast/subtitle/:token/:subId', (_req: Request, res: Response) => {
+    setCastCorsHeaders(res);
+    res.status(204).end();
+  });
+
+  app.get('/api/cast/subtitle/:token/:subId', async (req: Request, res: Response) => {
+    setCastCorsHeaders(res);
+    const resolved = resolveCastGrant(req.params.token);
+    const { subId } = req.params;
+    if (!resolved) {
+      res.status(404).end();
+      return;
+    }
+    const { grant, session } = resolved;
+    const allowed = grant.subtitles.some((s) => s.id === subId);
+    if (!allowed || !DRIVE_FILE_ID_RE.test(subId)) {
+      res.status(404).end();
+      return;
+    }
+    try {
+      const upstream = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(subId)}?alt=media&supportsAllDrives=true`,
+        { headers: { Authorization: `Bearer ${session.accessToken}` } }
+      );
+      if (upstream.status === 401) {
+        castGrants.delete(grant.token);
+        sessions.delete(grant.hostSessionId);
+        res.status(401).end();
+        return;
+      }
+      if (!upstream.ok) {
+        res.status(upstream.status).end();
+        return;
+      }
+      res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.send(srtToVtt(await upstream.text()));
+    } catch {
+      res.status(502).end();
+    }
+  });
+
+  app.get('/api/cast/thumb/:token', async (req: Request, res: Response) => {
+    setCastCorsHeaders(res);
+    const resolved = resolveCastGrant(req.params.token);
+    if (!resolved) {
+      res.status(404).end();
+      return;
+    }
+    const { grant, session } = resolved;
+    await serveDriveThumbnail(res, session, grant.hostSessionId, grant.fileId);
+  });
+
+  // Cross-platform cloud sync REST API (/api/sync/v1/*)
+  registerSyncApiRoutes(app, __dirname);
 
   // Health check
   app.get('/api/health', (_req: Request, res: Response) => {

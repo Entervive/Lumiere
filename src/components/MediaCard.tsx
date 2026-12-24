@@ -14,6 +14,12 @@ interface MediaCardProps {
   episode?: LibraryEpisode;
   subtitleNote?: string;
   completed?: boolean;
+  seriesProgress?: {
+    watchedCount: number;
+    totalCount: number;
+    ratio: number;
+    hasInProgress?: boolean;
+  };
   onClick: () => void;
   onQuickPlay?: () => void;
   className?: string;
@@ -30,13 +36,24 @@ export function MediaCard({
   episode,
   subtitleNote,
   completed = false,
+  seriesProgress,
   onClick,
   onQuickPlay,
   className = '',
 }: MediaCardProps) {
   const ratio = getProgressRatio(progress);
   const inProgress = Boolean(progress && progress.positionSec >= 10 && !progress.completed);
-  const isDone = completed || Boolean(progress?.completed);
+  const isDone =
+    completed ||
+    Boolean(progress?.completed) ||
+    Boolean(seriesProgress && seriesProgress.totalCount > 0 && seriesProgress.watchedCount >= seriesProgress.totalCount);
+  const showSeriesBar =
+    Boolean(seriesProgress) &&
+    !isDone &&
+    ((seriesProgress?.watchedCount || 0) > 0 || Boolean(seriesProgress?.hasInProgress));
+  const seriesBarPct = showSeriesBar
+    ? Math.max(4, Math.round((seriesProgress?.ratio || 0) * 100))
+    : 0;
 
   const metaParts: string[] = [];
   if (episode) {
@@ -47,7 +64,15 @@ export function MediaCard({
   } else {
     if (item.year) metaParts.push(String(item.year));
     if (item.kind === 'series') {
-      metaParts.push(`${item.episodeCount} ep${item.episodeCount === 1 ? '' : 's'}`);
+      if (seriesProgress && seriesProgress.totalCount > 0 && seriesProgress.watchedCount > 0) {
+        metaParts.push(
+          seriesProgress.watchedCount >= seriesProgress.totalCount
+            ? `${seriesProgress.totalCount} eps · Watched`
+            : `${seriesProgress.watchedCount} / ${seriesProgress.totalCount} watched`
+        );
+      } else {
+        metaParts.push(`${item.episodeCount} ep${item.episodeCount === 1 ? '' : 's'}`);
+      }
     } else if (item.durationSec > 0) {
       metaParts.push(formatDuration(item.durationSec));
     }
@@ -110,15 +135,25 @@ export function MediaCard({
           </span>
         )}
 
-        {/* Resume progress bar */}
-        {inProgress && ratio > 0 && (
+        {/* Resume / Series watched progress bar */}
+        {inProgress && ratio > 0 ? (
           <div className="absolute inset-x-0 bottom-0 h-[3px] bg-white/18">
             <div
               className="h-full bg-[#f2a93b]"
               style={{ width: `${Math.round(ratio * 100)}%` }}
             />
           </div>
-        )}
+        ) : showSeriesBar ? (
+          <div
+            className="absolute inset-x-0 bottom-0 h-[3px] bg-white/18"
+            title={`${seriesProgress?.watchedCount ?? 0} of ${seriesProgress?.totalCount ?? 0} episodes watched`}
+          >
+            <div
+              className="h-full bg-[#f2a93b] transition-[width] duration-300"
+              style={{ width: `${seriesBarPct}%` }}
+            />
+          </div>
+        ) : null}
       </div>
 
       {/* Unboxed title and metadata */}

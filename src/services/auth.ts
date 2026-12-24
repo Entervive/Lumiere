@@ -6,10 +6,23 @@ import {
   onAuthStateChanged,
   User,
 } from 'firebase/auth';
+import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
-const app = initializeApp(firebaseConfig);
-const auth = getAuth(app);
+export const app = initializeApp(firebaseConfig);
+export const auth = getAuth(app);
+export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+
+async function testConnection() {
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+    }
+  }
+}
+void testConnection();
 
 const provider = new GoogleAuthProvider();
 // Strictly read-only Google Drive scope per user choice & least-privilege principle
@@ -54,6 +67,15 @@ export const googleSignIn = async (): Promise<{ user: User; accessToken: string 
 };
 
 export const getAccessToken = (): string | null => cachedAccessToken;
+
+export const getCurrentIdToken = async (forceRefresh = false): Promise<string | null> => {
+  if (!auth.currentUser) return null;
+  try {
+    return await auth.currentUser.getIdToken(forceRefresh);
+  } catch {
+    return null;
+  }
+};
 
 export const clearCachedToken = () => {
   cachedAccessToken = null;

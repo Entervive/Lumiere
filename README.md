@@ -42,7 +42,7 @@ A sleek, OLED-dark personal cloud cinema that turns your **Google Drive** folder
 
 2. **Configure environment variables**
 
-   Copy `.env.example` to `.env` and fill in your values (for self-hosting, set `APP_URL` to your site URL and configure your Firebase web config in `firebase-applet-config.json`):
+   Copy `.env.example` to `.env` and fill in your values (for self-hosting, set `APP_URL` to your site URL). To use your own Firebase and Google OAuth project, copy `firebase-applet-config.example.json` to `firebase-applet-config.json` and replace the placeholder values:
 
    ```bash
    cp .env.example .env
@@ -96,16 +96,58 @@ uncommitted source changes. The host needs Node.js 22, npm, rsync, and the
 `devil` CLI. The deployment preserves the live `.env`, `.cache`, and `tmp`
 directories. Firebase must authorize `lumaire.entervive.pl` for Google sign-in.
 
+## Cross-Platform Sync REST API (`/api/sync/v1/*`)
+
+Lumaire syncs watch progress, episode and series resume state, collections, Dimensions tags, connected Drive folders, IMDb matches, and playback preferences to **Firebase Firestore** (owner-isolated under `/users/{uid}/...`, runs fully on the free Spark tier).
+
+Future **Android**, **iPhone**, TV, or desktop apps can authenticate with **Google Sign-In / Firebase Auth** and pass their Firebase ID token to the versioned REST API:
+
+```text
+Authorization: Bearer <Firebase ID Token>
+```
+
+| Method & Path | Purpose |
+| :--- | :--- |
+| `GET /api/sync/v1/health` | Public API discovery & configured project ID |
+| `GET /api/sync/v1/snapshot?since=<epochMs>` | Full or delta JSON dump across all synced buckets |
+| `GET / PUT /api/sync/v1/preferences` | Playback settings, subtitle/audio EQ, connected Drive folders |
+| `GET /api/sync/v1/progress?since=<epochMs>` | List per-file resume timestamps and watched status |
+| `PUT / DELETE /api/sync/v1/progress/:fileId` | Update or clear resume point for a movie or episode |
+| `GET /api/sync/v1/series-state?since=<epochMs>` | Compact per-series **Up Next** / last-watched rollup |
+| `PUT /api/sync/v1/series-state/:seriesKey` | Update series resume rollup directly |
+| `GET /api/sync/v1/collections?since=<epochMs>` | List custom collections (including soft-delete tombstones) |
+| `PUT / DELETE /api/sync/v1/collections/:id` | Create/update a collection or mark it deleted |
+| `GET /api/sync/v1/meta?since=<epochMs>` | List custom metadata and Dimensions tags |
+| `PUT /api/sync/v1/meta/:itemKey` | Update title, overview, genres, or Dimensions |
+| `GET /api/sync/v1/artwork?since=<epochMs>` | List synced IMDb matches and poster metadata |
+| `PUT /api/sync/v1/artwork/:itemKey` | Save a manual IMDb match across devices |
+| `POST /api/sync/v1/batch` | Flush an offline queue (up to 50 writes) in one request |
+
+Example:
+
+```bash
+curl -H "Authorization: Bearer $FIREBASE_ID_TOKEN" \
+  https://lumaire.entervive.pl/api/sync/v1/snapshot?since=0
+```
+
+Conflict resolution uses per-record last-write-wins by `updatedAt` (epoch milliseconds). Each server request verifies the Firebase ID token signature, issuer, audience, and expiration using Google's public certificates, then forwards the caller's token to Firestore so database security rules remain enforced end-to-end (no service account key or extra server packages required).
+
+---
+
 ## Project Structure
 
 ```text
 server.ts                     Express backend, Drive stream/thumb proxies, ffmpeg transcoding,
                               metadata & cached poster proxy, Watch Together WebSocket server
+serverSyncApi.ts              Token-verified REST sync API (/api/sync/v1/*) forwarding to Firestore
+firestore.rules               Owner-only Firestore security rules (strict schema & timestamp checks)
+firebase-blueprint.json       Firestore entity schema & collection path definitions
 src/
-  App.tsx                     Main app shell, library state, background artwork enrichment
+  App.tsx                     Main app shell, library state, cloud sync coordinator, artwork enrichment
   types.ts                    Shared TypeScript models
   services/
-    auth.ts                   Firebase Google sign-in (in-memory Drive token only)
+    auth.ts                   Firebase Google sign-in & Firestore init (in-memory Drive token only)
+    cloudSync.ts              Firestore merge engine, throttled writes & real-time listeners
     drive.ts                  Paginated Google Drive browsing, sync & subtitle pairing
     parser.ts                 Filename/folder parser, series grouping, extras detection, Dimensions
     metadata.ts               IMDb search, tt-ID lookup, episode artwork & poster download helpers
@@ -114,6 +156,7 @@ src/
   components/
     CinemaPlayer.tsx          Full video player (HLS, transcode modes, subtitles, audio/picture EQ)
     DetailModal.tsx           Details, IMDb matcher, poster download, episodes & extras
+    FoldersView.tsx           Drive folder picker, playback settings, Cloud Sync & Mobile API panel
     WatchPartySidebar.tsx     Live room chat, members & reactions
     SpotlightHero.tsx         Hero backdrop & framed 2:3 poster showcase
     MediaArtwork.tsx          Cascading artwork loader with dynamic accent extraction

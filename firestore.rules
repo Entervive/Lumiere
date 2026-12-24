@@ -1,0 +1,345 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isOwner(userId) && request.auth.token.email_verified == true;
+    }
+
+    function isValidOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isValidOptionalNumber(data, key, minVal, maxVal) {
+      return !(key in data) || ((data[key] is int || data[key] is float) && data[key] >= minVal && data[key] <= maxVal);
+    }
+
+    function isValidOptionalBool(data, key) {
+      return !(key in data) || (data[key] is bool);
+    }
+
+    function isValidStringArray(arr, maxLen) {
+      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 180));
+    }
+
+    function isValidOptionalStringArray(data, key, maxLen) {
+      return !(key in data) || isValidStringArray(data[key], maxLen);
+    }
+
+    function isValidOptionalUrl(data, key, maxLen) {
+      return !(key in data) || (
+        data[key] is string &&
+        data[key].size() <= maxLen &&
+        (data[key].size() == 0 || data[key].matches('^https://.*') || data[key].matches('^/api/metadata/.*'))
+      );
+    }
+
+    function isValidFoldersArray(arr) {
+      return arr is list && arr.size() <= 50 && (
+        arr.size() == 0 || (
+          arr[0] is map &&
+          'id' in arr[0] && arr[0].id is string && arr[0].id.size() <= 128 &&
+          'name' in arr[0] && arr[0].name is string && arr[0].name.size() <= 200
+        )
+      );
+    }
+
+    function isValidUserPreferences(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'schemaVersion', 'autoplayNext', 'defaultSpeed',
+          'rememberSubtitles', 'subtitleSize', 'subtitleColor', 'subtitleBgOpacity',
+          'subtitleDelaySec', 'audioBoost', 'stereoPan', 'brightness',
+          'contrast', 'saturation', 'warmth', 'connectedFolders',
+          'updatedAt', 'serverUpdatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'schemaVersion', 'autoplayNext', 'defaultSpeed',
+          'rememberSubtitles', 'autoSkipIntro', 'autoSkipRecap',
+          'subtitleSize', 'subtitleColor', 'subtitleBgOpacity',
+          'subtitleDelaySec', 'audioBoost', 'stereoPan', 'brightness',
+          'contrast', 'saturation', 'warmth', 'connectedFolders',
+          'updatedAt', 'serverUpdatedAt'
+        ]) &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        (data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 100) &&
+        data.autoplayNext is bool &&
+        ((data.defaultSpeed is int || data.defaultSpeed is float) && data.defaultSpeed >= 0.25 && data.defaultSpeed <= 4) &&
+        data.rememberSubtitles is bool &&
+        isValidOptionalBool(data, 'autoSkipIntro') &&
+        isValidOptionalBool(data, 'autoSkipRecap') &&
+        (data.subtitleSize in ['sm', 'md', 'lg', 'xl']) &&
+        (data.subtitleColor in ['#ffffff', '#f2a93b', '#e5e7eb', '#93c5fd']) &&
+        (data.subtitleBgOpacity in ['none', 'soft', 'solid']) &&
+        ((data.subtitleDelaySec is int || data.subtitleDelaySec is float) && data.subtitleDelaySec >= -30 && data.subtitleDelaySec <= 30) &&
+        ((data.audioBoost is int || data.audioBoost is float) && data.audioBoost >= 1 && data.audioBoost <= 2.5) &&
+        ((data.stereoPan is int || data.stereoPan is float) && data.stereoPan >= -1 && data.stereoPan <= 1) &&
+        ((data.brightness is int || data.brightness is float) && data.brightness >= 0.5 && data.brightness <= 1.8) &&
+        ((data.contrast is int || data.contrast is float) && data.contrast >= 0.5 && data.contrast <= 1.8) &&
+        ((data.saturation is int || data.saturation is float) && data.saturation >= 0 && data.saturation <= 2) &&
+        ((data.warmth is int || data.warmth is float) && data.warmth >= 0 && data.warmth <= 0.6) &&
+        isValidFoldersArray(data.connectedFolders) &&
+        ((data.updatedAt is int || data.updatedAt is float) && data.updatedAt >= 0) &&
+        data.serverUpdatedAt == request.time;
+    }
+
+    function isValidWatchProgress(data, userId, fileId) {
+      return data.keys().hasAll([
+          'ownerId', 'fileId', 'positionSec', 'durationSec', 'completed', 'updatedAt', 'serverUpdatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'fileId', 'positionSec', 'durationSec', 'completed',
+          'mediaKind', 'title', 'itemKey', 'seriesKey', 'seasonNumber',
+          'episodeNumber', 'episodeTitle', 'updatedAt', 'serverUpdatedAt'
+        ]) &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        data.fileId == fileId &&
+        isValidId(data.fileId) &&
+        ((data.positionSec is int || data.positionSec is float) && data.positionSec >= 0 && data.positionSec <= 604800) &&
+        ((data.durationSec is int || data.durationSec is float) && data.durationSec >= 0 && data.durationSec <= 604800) &&
+        data.completed is bool &&
+        (!('mediaKind' in data) || data.mediaKind in ['movie', 'series']) &&
+        isValidOptionalString(data, 'title', 240) &&
+        isValidOptionalString(data, 'itemKey', 180) &&
+        isValidOptionalString(data, 'seriesKey', 180) &&
+        isValidOptionalNumber(data, 'seasonNumber', 0, 500) &&
+        isValidOptionalNumber(data, 'episodeNumber', 0, 5000) &&
+        isValidOptionalString(data, 'episodeTitle', 240) &&
+        ((data.updatedAt is int || data.updatedAt is float) && data.updatedAt >= 0) &&
+        data.serverUpdatedAt == request.time;
+    }
+
+    function isValidSeriesState(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'seriesKey', 'seriesTitle', 'completedCount', 'updatedAt', 'serverUpdatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'seriesKey', 'seriesTitle', 'lastFileId', 'lastSeason',
+          'lastEpisode', 'nextFileId', 'nextSeason', 'nextEpisode',
+          'completedCount', 'updatedAt', 'serverUpdatedAt'
+        ]) &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        (data.seriesKey is string && data.seriesKey.size() >= 1 && data.seriesKey.size() <= 180) &&
+        (data.seriesTitle is string && data.seriesTitle.size() >= 1 && data.seriesTitle.size() <= 240) &&
+        isValidOptionalString(data, 'lastFileId', 128) &&
+        isValidOptionalNumber(data, 'lastSeason', 0, 500) &&
+        isValidOptionalNumber(data, 'lastEpisode', 0, 5000) &&
+        isValidOptionalString(data, 'nextFileId', 128) &&
+        isValidOptionalNumber(data, 'nextSeason', 0, 500) &&
+        isValidOptionalNumber(data, 'nextEpisode', 0, 5000) &&
+        ((data.completedCount is int || data.completedCount is float) && data.completedCount >= 0 && data.completedCount <= 20000) &&
+        ((data.updatedAt is int || data.updatedAt is float) && data.updatedAt >= 0) &&
+        data.serverUpdatedAt == request.time;
+    }
+
+    function isValidCollection(data, userId, collectionId) {
+      return data.keys().hasAll([
+          'ownerId', 'id', 'name', 'itemIds', 'createdAt', 'updatedAt', 'deleted', 'serverUpdatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'id', 'name', 'description', 'itemIds', 'createdAt', 'updatedAt', 'deleted', 'serverUpdatedAt'
+        ]) &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        data.id == collectionId &&
+        isValidId(data.id) &&
+        (data.name is string && data.name.size() >= 1 && data.name.size() <= 120) &&
+        isValidOptionalString(data, 'description', 500) &&
+        isValidStringArray(data.itemIds, 250) &&
+        ((data.createdAt is int || data.createdAt is float) && data.createdAt >= 0) &&
+        ((data.updatedAt is int || data.updatedAt is float) && data.updatedAt >= 0) &&
+        data.deleted is bool &&
+        data.serverUpdatedAt == request.time;
+    }
+
+    function isValidItemMeta(data, userId) {
+      return data.keys().hasAll(['ownerId', 'itemId', 'updatedAt', 'serverUpdatedAt']) &&
+        data.keys().hasOnly([
+          'ownerId', 'itemId', 'title', 'year', 'overview', 'directorNote',
+          'genres', 'pace', 'mood', 'complexity', 'manuallyTagged',
+          'updatedAt', 'serverUpdatedAt'
+        ]) &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        (data.itemId is string && data.itemId.size() >= 1 && data.itemId.size() <= 180) &&
+        isValidOptionalString(data, 'title', 240) &&
+        isValidOptionalNumber(data, 'year', 1880, 2100) &&
+        isValidOptionalString(data, 'overview', 2000) &&
+        isValidOptionalString(data, 'directorNote', 1000) &&
+        isValidOptionalStringArray(data, 'genres', 20) &&
+        (!('pace' in data) || data.pace in ['Contemplative', 'Steady', 'Brisk']) &&
+        (!('mood' in data) || data.mood in ['Light', 'Warm', 'Atmospheric', 'Intense']) &&
+        (!('complexity' in data) || data.complexity in ['Relaxed', 'Layered', 'Dense']) &&
+        isValidOptionalBool(data, 'manuallyTagged') &&
+        ((data.updatedAt is int || data.updatedAt is float) && data.updatedAt >= 0) &&
+        data.serverUpdatedAt == request.time;
+    }
+
+    function isValidArtworkMatch(data, userId) {
+      return data.keys().hasAll(['ownerId', 'itemId', 'found', 'fetchedAt', 'updatedAt', 'serverUpdatedAt']) &&
+        data.keys().hasOnly([
+          'ownerId', 'itemId', 'imdbId', 'matchedTitle', 'posterUrl', 'backdropUrl',
+          'overview', 'cast', 'genres', 'year', 'manualMatch', 'found',
+          'fetchedAt', 'updatedAt', 'serverUpdatedAt'
+        ]) &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        (data.itemId is string && data.itemId.size() >= 1 && data.itemId.size() <= 180) &&
+        (!('imdbId' in data) || (data.imdbId is string && data.imdbId.size() <= 32 && data.imdbId.matches('^tt[0-9]{4,12}$'))) &&
+        isValidOptionalString(data, 'matchedTitle', 240) &&
+        isValidOptionalUrl(data, 'posterUrl', 1000) &&
+        isValidOptionalUrl(data, 'backdropUrl', 1000) &&
+        isValidOptionalString(data, 'overview', 2500) &&
+        isValidOptionalString(data, 'cast', 500) &&
+        isValidOptionalStringArray(data, 'genres', 20) &&
+        isValidOptionalNumber(data, 'year', 1880, 2100) &&
+        isValidOptionalBool(data, 'manualMatch') &&
+        data.found is bool &&
+        ((data.fetchedAt is int || data.fetchedAt is float) && data.fetchedAt >= 0) &&
+        ((data.updatedAt is int || data.updatedAt is float) && data.updatedAt >= 0) &&
+        data.serverUpdatedAt == request.time;
+    }
+
+    match /users/{userId} {
+      // 1. User preferences & connected Drive folders (doc ID: preferences)
+      match /config/{configId} {
+        allow get: if isOwner(userId) && configId == 'preferences';
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) && configId == 'preferences' &&
+          isValidUserPreferences(incoming(), userId);
+        allow update: if isVerifiedOwner(userId) && configId == 'preferences' &&
+          isValidUserPreferences(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'schemaVersion', 'autoplayNext', 'defaultSpeed', 'rememberSubtitles',
+            'autoSkipIntro', 'autoSkipRecap',
+            'subtitleSize', 'subtitleColor', 'subtitleBgOpacity', 'subtitleDelaySec',
+            'audioBoost', 'stereoPan', 'brightness', 'contrast', 'saturation',
+            'warmth', 'connectedFolders', 'updatedAt', 'serverUpdatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && configId == 'preferences' &&
+          existing().ownerId == request.auth.uid;
+      }
+
+      // 2. Per-video watch progress
+      match /progress/{fileId} {
+        allow get: if isOwner(userId) && isValidId(fileId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) && isValidId(fileId) &&
+          isValidWatchProgress(incoming(), userId, fileId);
+        allow update: if isVerifiedOwner(userId) && isValidId(fileId) &&
+          isValidWatchProgress(incoming(), userId, fileId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().fileId == existing().fileId &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'positionSec', 'durationSec', 'completed', 'mediaKind', 'title',
+            'itemKey', 'seriesKey', 'seasonNumber', 'episodeNumber',
+            'episodeTitle', 'updatedAt', 'serverUpdatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(fileId) &&
+          existing().ownerId == request.auth.uid;
+      }
+
+      // 3. Per-series Up Next rollup state
+      match /seriesState/{seriesDocId} {
+        allow get: if isOwner(userId) && isValidId(seriesDocId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) && isValidId(seriesDocId) &&
+          isValidSeriesState(incoming(), userId);
+        allow update: if isVerifiedOwner(userId) && isValidId(seriesDocId) &&
+          isValidSeriesState(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().seriesKey == existing().seriesKey &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'seriesTitle', 'lastFileId', 'lastSeason', 'lastEpisode',
+            'nextFileId', 'nextSeason', 'nextEpisode',
+            'completedCount', 'updatedAt', 'serverUpdatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(seriesDocId) &&
+          existing().ownerId == request.auth.uid;
+      }
+
+      // 4. Custom collections (with soft-delete tombstone flag)
+      match /collections/{collectionId} {
+        allow get: if isOwner(userId) && isValidId(collectionId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) && isValidId(collectionId) &&
+          isValidCollection(incoming(), userId, collectionId);
+        allow update: if isVerifiedOwner(userId) && isValidId(collectionId) &&
+          isValidCollection(incoming(), userId, collectionId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().id == existing().id &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'description', 'itemIds', 'updatedAt', 'deleted', 'serverUpdatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(collectionId) &&
+          existing().ownerId == request.auth.uid;
+      }
+
+      // 5. Custom metadata & Dimensions tags
+      match /itemMeta/{itemDocId} {
+        allow get: if isOwner(userId) && isValidId(itemDocId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) && isValidId(itemDocId) &&
+          isValidItemMeta(incoming(), userId);
+        allow update: if isVerifiedOwner(userId) && isValidId(itemDocId) &&
+          isValidItemMeta(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().itemId == existing().itemId &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'year', 'overview', 'directorNote', 'genres',
+            'pace', 'mood', 'complexity', 'manuallyTagged',
+            'updatedAt', 'serverUpdatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(itemDocId) &&
+          existing().ownerId == request.auth.uid;
+      }
+
+      // 6. Synced IMDb matches & artwork URLs
+      match /artwork/{itemDocId} {
+        allow get: if isOwner(userId) && isValidId(itemDocId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) && isValidId(itemDocId) &&
+          isValidArtworkMatch(incoming(), userId);
+        allow update: if isVerifiedOwner(userId) && isValidId(itemDocId) &&
+          isValidArtworkMatch(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().itemId == existing().itemId &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'imdbId', 'matchedTitle', 'posterUrl', 'backdropUrl',
+            'overview', 'cast', 'genres', 'year', 'manualMatch',
+            'found', 'fetchedAt', 'updatedAt', 'serverUpdatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(itemDocId) &&
+          existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Check,
   Download,
@@ -31,6 +31,7 @@ import {
   formatDuration,
   getItemWatchStatus,
   getProgressRatio,
+  getSeriesWatchStats,
   getSimilarItems,
 } from '../services/parser';
 import {
@@ -76,6 +77,7 @@ export function DetailModal({
   onOpenOtherItem,
 }: DetailModalProps) {
   const [accentRgb, setAccentRgb] = useState('242, 169, 59');
+  const [detectedWideBanner, setDetectedWideBanner] = useState(false);
   const [activeSeason, setActiveSeason] = useState<number>(
     item.kind === 'series' ? item.seasons[0]?.seasonNumber ?? 1 : 1
   );
@@ -109,7 +111,17 @@ export function DetailModal({
     setImdbSearchedOnce(false);
     setImdbError(null);
     setShowCollectionsMenu(false);
+    setDetectedWideBanner(false);
   }, [item.id]);
+
+  const handleBannerDimensions = useCallback(
+    ({ width, height }: { width: number; height: number; isExternal: boolean }) => {
+      if (height > 0 && width / height >= 1.25) {
+        setDetectedWideBanner(true);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -282,8 +294,8 @@ export function DetailModal({
           <X className="w-5 h-5" aria-hidden="true" />
         </button>
 
-        {/* Backdrop header with optional crisp poster thumbnail */}
-        <div className="relative h-[280px] sm:h-[360px] w-full overflow-hidden">
+        {/* Backdrop header with crisp widescreen banner or ambient portrait fallback */}
+        <div className="relative h-[300px] sm:h-[400px] w-full overflow-hidden">
           <MediaArtwork
             sessionId={sessionId}
             fileId={primaryFile.id}
@@ -292,16 +304,32 @@ export function DetailModal({
             year={item.year || itemArtwork?.year}
             externalUrl={itemArtwork?.backdropUrl || itemArtwork?.posterUrl}
             variant="hero"
+            imgClassName={
+              itemArtwork?.hasWideBackdrop || detectedWideBanner
+                ? 'object-cover object-[center_22%]'
+                : 'object-cover object-center'
+            }
             onColorExtracted={setAccentRgb}
-            className={`w-full h-full ${itemArtwork?.posterUrl ? 'blur-2xl scale-110 opacity-55' : ''}`}
+            onImageDimensions={handleBannerDimensions}
+            className={`w-full h-full ${
+              itemArtwork?.hasWideBackdrop || detectedWideBanner
+                ? 'opacity-100'
+                : itemArtwork?.posterUrl
+                ? 'blur-xl scale-105 opacity-70'
+                : ''
+            }`}
           />
           <div
             className="absolute inset-0 pointer-events-none"
             style={{
-              background: `radial-gradient(ellipse at 70% 20%, rgba(${accentRgb}, 0.28), transparent 60%)`,
+              background:
+                itemArtwork?.hasWideBackdrop || detectedWideBanner
+                  ? `radial-gradient(ellipse at 70% 25%, rgba(${accentRgb}, 0.14), transparent 55%)`
+                  : `radial-gradient(ellipse at 70% 20%, rgba(${accentRgb}, 0.28), transparent 60%)`,
             }}
           />
-          <div className="absolute inset-0 bg-gradient-to-t from-[#0c0c0f] via-[#0c0c0f]/45 to-transparent" />
+          <div className="absolute inset-0 bg-gradient-to-t from-[#0c0c0f] via-[#0c0c0f]/35 to-transparent" />
+          <div className="absolute inset-0 bg-gradient-to-r from-[#0c0c0f]/60 via-transparent to-transparent" />
 
           <div className="absolute bottom-6 left-6 right-6 sm:left-8 sm:right-8 flex items-end gap-5">
             {itemArtwork?.posterUrl && (
@@ -1006,6 +1034,7 @@ export function DetailModal({
                     aspect="poster"
                     subtitleNote={reason}
                     completed={getItemWatchStatus(sim, progressMap) === 'completed'}
+                    seriesProgress={getSeriesWatchStats(sim, progressMap)}
                     onClick={() => onOpenOtherItem(sim)}
                   />
                 ))}

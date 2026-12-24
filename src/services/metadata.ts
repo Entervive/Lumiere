@@ -28,6 +28,8 @@ export async function lookupArtworkMetadata(
       matchedTitle?: string;
       posterUrl?: string;
       backdropUrl?: string;
+      hasWideBackdrop?: boolean;
+      bannerChecked?: boolean;
       overview?: string;
       cast?: string;
       genres?: string[];
@@ -40,6 +42,8 @@ export async function lookupArtworkMetadata(
       matchedTitle: data.matchedTitle,
       posterUrl: data.posterUrl,
       backdropUrl: data.backdropUrl,
+      hasWideBackdrop: Boolean(data.hasWideBackdrop),
+      bannerChecked: Boolean(data.bannerChecked),
       overview: data.overview,
       cast: data.cast,
       genres: data.genres,

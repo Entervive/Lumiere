@@ -12,6 +12,7 @@ interface FilterBarProps {
   onChange: (next: LibraryFilters) => void;
   onReset: () => void;
   onOpenSource?: () => void;
+  onOpenQuickSearch?: () => void;
   resultCount: number;
   totalCount: number;
   hideKindToggle?: boolean;
@@ -67,6 +68,7 @@ export function FilterBar({
   onChange,
   onReset,
   onOpenSource,
+  onOpenQuickSearch,
   resultCount,
   totalCount,
   hideKindToggle = false,
@@ -103,7 +105,7 @@ export function FilterBar({
               aria-label="Search library"
               className="w-full pl-10 pr-9 py-2 rounded-lg bg-[#111114] border border-white/10 text-sm text-[#f5f5f7] placeholder:text-[#71717a] focus:border-[#f2a93b] focus:outline-none transition-colors"
             />
-            {filters.query && (
+            {filters.query ? (
               <button
                 type="button"
                 aria-label="Clear search"
@@ -112,7 +114,16 @@ export function FilterBar({
               >
                 <X className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
-            )}
+            ) : onOpenQuickSearch ? (
+              <button
+                type="button"
+                onClick={onOpenQuickSearch}
+                title="Open Quick Search (/)"
+                className="absolute right-2 top-1/2 -translate-y-1/2 px-1.5 py-0.5 rounded bg-white/8 hover:bg-white/15 font-mono text-[10px] text-[#9ca3af] hover:text-[#f5f5f7] cursor-pointer transition-colors"
+              >
+                /
+              </button>
+            ) : null}
           </div>
 
           {!hideKindToggle && (

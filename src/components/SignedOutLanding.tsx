@@ -215,7 +215,7 @@ export function SignedOutLanding({
               <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[#9ca3af]">
                 <span>Read-only Drive access</span>
                 <span aria-hidden="true">·</span>
-                <span>Watch history stays in this browser</span>
+                <span>Optional cross-device sync</span>
                 <span aria-hidden="true">·</span>
                 <span>No ads or tracking</span>
               </div>
@@ -390,7 +390,7 @@ export function SignedOutLanding({
                 <div>
                   <div className="flex items-center gap-2 text-xs text-[#9ca3af] mb-2.5">
                     <Lock className="w-3.5 h-3.5 text-[#f2a93b]" aria-hidden="true" />
-                    <span>Zero database tracking · Self-hostable</span>
+                    <span>No ads or tracking · Self-hostable</span>
                   </div>
                   <h3 className="font-display text-xl sm:text-2xl font-semibold text-[#f5f5f7] mb-3">
                     04. Private by architecture
@@ -416,10 +416,10 @@ export function SignedOutLanding({
                     </p>
                   </div>
                   <div className="py-4 flex flex-col sm:flex-row sm:items-baseline sm:justify-between gap-1.5">
-                    <h4 className="text-sm font-medium text-[#f5f5f7]">Browser-local history</h4>
+                    <h4 className="text-sm font-medium text-[#f5f5f7]">Owner-scoped sync</h4>
                     <p className="text-sm text-[#9ca3af] sm:text-right max-w-md">
-                      Up Next progress, Dimensions filters, and subtitle preferences stay on your
-                      device.
+                      Watch progress, Dimensions filters, and subtitle preferences stay local or
+                      sync securely only to your own account.
                     </p>
                   </div>
                 </div>
@@ -531,7 +531,13 @@ export function SignedOutLanding({
               Playback
             </a>
             <a href="#privacy" className="hover:text-[#f5f5f7] transition-colors whitespace-nowrap">
-              Privacy
+              Security
+            </a>
+            <a href="/privacy" className="hover:text-[#f5f5f7] transition-colors whitespace-nowrap">
+              Privacy Policy
+            </a>
+            <a href="/terms" className="hover:text-[#f5f5f7] transition-colors whitespace-nowrap">
+              Terms of Service
             </a>
             {onOpenSource && (
               <button

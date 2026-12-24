@@ -58,7 +58,29 @@ export interface WatchProgress {
   durationSec: number;
   updatedAt: number;
   completed: boolean;
+  mediaKind?: 'movie' | 'series';
+  title?: string;
+  itemKey?: string;
+  seriesKey?: string;
+  seasonNumber?: number;
+  episodeNumber?: number;
+  episodeTitle?: string;
 }
+
+export interface SeriesStateRecord {
+  seriesKey: string;
+  seriesTitle: string;
+  lastFileId?: string;
+  lastSeason?: number;
+  lastEpisode?: number;
+  nextFileId?: string;
+  nextSeason?: number;
+  nextEpisode?: number;
+  completedCount: number;
+  updatedAt: number;
+}
+
+export type CloudSyncStatus = 'idle' | 'syncing' | 'synced' | 'offline' | 'error' | 'disabled';
 
 export interface ItemUserMeta {
   title?: string;
@@ -68,6 +90,7 @@ export interface ItemUserMeta {
   genres?: string[];
   dimensions?: Dimensions;
   manuallyTagged?: boolean;
+  updatedAt?: number;
 }
 
 export interface EpisodeArtwork {
@@ -81,6 +104,8 @@ export interface ArtworkMetadata {
   matchedTitle?: string;
   posterUrl?: string;
   backdropUrl?: string;
+  hasWideBackdrop?: boolean;
+  bannerChecked?: boolean;
   overview?: string;
   cast?: string;
   genres?: string[];
@@ -89,6 +114,7 @@ export interface ArtworkMetadata {
   manualMatch?: boolean;
   found: boolean;
   fetchedAt: number;
+  updatedAt?: number;
 }
 
 export interface ImdbSearchCandidate {
@@ -109,6 +135,8 @@ export interface Collection {
   description?: string;
   itemIds: string[];
   createdAt: number;
+  updatedAt?: number;
+  deleted?: boolean;
 }
 
 export interface ParsedMeta {
@@ -252,10 +280,33 @@ export const DEFAULT_ENHANCEMENTS: PlayerEnhancements = {
   },
 };
 
+export interface SegmentRange {
+  startSec: number;
+  endSec: number | null;
+  source: 'introdb' | 'theintrodb';
+  confidence?: number;
+}
+
+export interface MediaSegments {
+  imdbId: string;
+  mediaType: 'movie' | 'episode';
+  season?: number;
+  episode?: number;
+  intro?: SegmentRange;
+  recap?: SegmentRange;
+  outro?: SegmentRange;
+  postCredits?: SegmentRange;
+  sources: Array<'introdb' | 'theintrodb'>;
+  found: boolean;
+  fetchedAt: number;
+}
+
 export interface PlayerSettings {
   autoplayNext: boolean;
   defaultSpeed: number;
   rememberSubtitles: boolean;
+  autoSkipIntro?: boolean;
+  autoSkipRecap?: boolean;
 }
 
 export interface CustomPlaybackSource {

@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { FolderPlus, Plus, Trash2, X } from 'lucide-react';
 import { ArtworkMetadata, Collection, LibraryItem, WatchProgress } from '../types';
 import { MediaCard } from './MediaCard';
-import { getItemWatchStatus } from '../services/parser';
+import { getItemWatchStatus, getSeriesWatchStats } from '../services/parser';
 
 interface CollectionsViewProps {
   sessionId: string | null;
@@ -187,6 +187,7 @@ export function CollectionsView({
                             item.kind === 'movie' ? progressMap[item.file.id] : undefined
                           }
                           completed={getItemWatchStatus(item, progressMap) === 'completed'}
+                          seriesProgress={getSeriesWatchStats(item, progressMap)}
                           onClick={() => onOpenDetails(item)}
                           onQuickPlay={() => onQuickPlay(item)}
                         />

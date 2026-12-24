@@ -883,6 +883,35 @@ export function getItemWatchStatus(
   return 'unwatched';
 }
 
+export interface SeriesWatchStats {
+  watchedCount: number;
+  totalCount: number;
+  ratio: number;
+  hasInProgress: boolean;
+}
+
+export function getSeriesWatchStats(
+  item: LibraryItem,
+  progressMap: Record<string, WatchProgress>
+): SeriesWatchStats | undefined {
+  if (item.kind !== 'series') return undefined;
+  const eps = item.seasons.flatMap((s) => s.episodes);
+  if (eps.length === 0) return undefined;
+  let watchedCount = 0;
+  let hasInProgress = false;
+  for (const ep of eps) {
+    const p = progressMap[ep.id];
+    if (p?.completed) watchedCount += 1;
+    else if (p && p.positionSec >= 10) hasInProgress = true;
+  }
+  return {
+    watchedCount,
+    totalCount: eps.length,
+    ratio: eps.length > 0 ? Math.min(1, Math.max(0, watchedCount / eps.length)) : 0,
+    hasInProgress,
+  };
+}
+
 export function filterAndSortItems(
   items: LibraryItem[],
   filters: LibraryFilters,

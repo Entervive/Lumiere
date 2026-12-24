@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   Captions,
+  Cast,
   ExternalLink,
   ListVideo,
   Maximize,
@@ -16,6 +17,7 @@ import {
   Sliders,
   SkipForward,
   Sparkles,
+  Tv,
   Users,
   Volume2,
   VolumeX,
@@ -23,12 +25,14 @@ import {
 } from 'lucide-react';
 import {
   ActiveWatchRoom,
+  ArtworkMetadata,
   CustomPlaybackSource,
   DEFAULT_ENHANCEMENTS,
   FloatingReaction,
   LibraryEpisode,
   LibraryItem,
   MediaFile,
+  MediaSegments,
   PlaybackMode,
   PlayerEnhancements,
   PlayerSettings,
@@ -39,8 +43,11 @@ import {
   RoomPlaybackState,
   WatchProgress,
 } from '../types';
-import { formatTimecode } from '../services/parser';
+import { formatDuration, formatTimecode, getSimilarItems } from '../services/parser';
+import { lookupMediaSegments } from '../services/segments';
 import { closeWatchRoom, createWatchRoom, getRoomsWsUrl } from '../services/rooms';
+import { isCastableNetworkUrl } from '../services/cast';
+import { CastMediaDescriptor, useRemoteCast } from '../hooks/useRemoteCast';
 import { WatchPartySidebar } from './WatchPartySidebar';
 
 interface CinemaPlayerProps {
@@ -48,6 +55,10 @@ interface CinemaPlayerProps {
   item?: LibraryItem | null;
   file?: MediaFile | null;
   episode?: LibraryEpisode;
+  imdbId?: string;
+  posterUrl?: string;
+  allItems?: LibraryItem[];
+  artworkMap?: Record<string, ArtworkMetadata>;
   customSource?: CustomPlaybackSource | null;
   initialProgress?: WatchProgress;
   settings: PlayerSettings;
@@ -58,6 +69,7 @@ interface CinemaPlayerProps {
   initialRoomMedia?: RoomMediaInfo | null;
   onSaveProgress?: (fileId: string, positionSec: number, durationSec: number, completed: boolean) => void;
   onPlayEpisode?: (item: LibraryItem, ep: LibraryEpisode) => void;
+  onPlayItem?: (item: LibraryItem, file: MediaFile, episode?: LibraryEpisode) => void;
   onRoomEnded?: (reason?: string) => void;
   onClose: () => void;
   onSessionExpired?: () => void;
@@ -98,6 +110,10 @@ export function CinemaPlayer({
   item = null,
   file = null,
   episode,
+  imdbId,
+  posterUrl,
+  allItems = [],
+  artworkMap = {},
   customSource = null,
   initialProgress,
   settings,
@@ -108,6 +124,7 @@ export function CinemaPlayer({
   initialRoomMedia = null,
   onSaveProgress,
   onPlayEpisode,
+  onPlayItem,
   onRoomEnded,
   onClose,
   onSessionExpired,
@@ -156,12 +173,22 @@ export function CinemaPlayer({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // Overlay drawers/menus
-  const [openMenu, setOpenMenu] = useState<'none' | 'subs' | 'av' | 'speed' | 'mode'>('none');
+  const [openMenu, setOpenMenu] = useState<'none' | 'subs' | 'av' | 'speed' | 'mode' | 'cast'>('none');
   const [showEpisodeDrawer, setShowEpisodeDrawer] = useState(false);
   const [activeSubId, setActiveSubId] = useState<string>('off');
   const [localSubs, setLocalSubs] = useState<LocalSubtitleTrack[]>([]);
   const [nextCountdown, setNextCountdown] = useState<number | null>(null);
   const [isDraggingSub, setIsDraggingSub] = useState(false);
+
+  // Smart skip markers (IntroDB + TheIntroDB) & end-of-movie suggestions
+  const [segments, setSegments] = useState<MediaSegments | null>(null);
+  const [undoSkip, setUndoSkip] = useState<{ label: string; returnSec: number } | null>(null);
+  const [dismissedMovieRecs, setDismissedMovieRecs] = useState(false);
+  const [movieEnded, setMovieEnded] = useState(false);
+  const hasAutoSkippedIntroRef = useRef(false);
+  const hasAutoSkippedRecapRef = useRef(false);
+  const dismissedOutroRef = useRef(false);
+  const triggeredOutroCountdownRef = useRef(false);
 
   // Watch Together state
   const [room, setRoom] = useState<ActiveWatchRoom | null>(initialRoom);
@@ -293,6 +320,146 @@ export function CinemaPlayer({
     }
     return [...tracks, ...localSubs];
   }, [file, sessionId, roomMedia, customSource, localSubs]);
+
+  // Build Chromecast/AirPlay media descriptor for active playback item
+  const resolvedPosterUrl = posterUrl || roomMedia?.thumbUrl || undefined;
+  const castDescriptor = useMemo<CastMediaDescriptor>(() => {
+    if (file && sessionId) {
+      return {
+        title: displayTitle,
+        subtitle: displaySubtitle,
+        posterUrl: resolvedPosterUrl,
+        mimeType: file.mimeType,
+        isHls: false,
+        isCastable: true,
+        tokenPayload: {
+          sessionId,
+          fileId: file.id,
+          title: displayTitle,
+          subtitleLabel: displaySubtitle,
+          mimeType: file.mimeType,
+          hasThumbnail: Boolean(file.hasThumbnail),
+          subtitles: file.subtitles.map((s) => ({
+            id: s.id,
+            name: s.name,
+            language: s.language,
+            format: s.format,
+          })),
+        },
+      };
+    }
+
+    if (roomMedia && room) {
+      if (roomMedia.sourceKind === 'drive') {
+        return {
+          title: displayTitle,
+          subtitle: displaySubtitle,
+          posterUrl: resolvedPosterUrl,
+          mimeType: roomMedia.mimeType,
+          isHls: false,
+          isCastable: true,
+          tokenPayload: {
+            roomId: room.roomId,
+            title: displayTitle,
+            subtitleLabel: displaySubtitle,
+            mimeType: roomMedia.mimeType,
+            hasThumbnail: Boolean(roomMedia.hasThumbnail),
+          },
+        };
+      }
+      if (roomMedia.directUrl && isCastableNetworkUrl(roomMedia.directUrl)) {
+        return {
+          title: displayTitle,
+          subtitle: displaySubtitle,
+          posterUrl: resolvedPosterUrl,
+          mimeType: roomMedia.mimeType,
+          isHls: Boolean(roomMedia.isHls || /\.m3u8(\?|$)/i.test(roomMedia.directUrl)),
+          isCastable: true,
+          directUrl: roomMedia.directUrl,
+        };
+      }
+    }
+
+    if (customSource) {
+      if (customSource.sourceKind === 'local') {
+        return {
+          title: displayTitle,
+          subtitle: displaySubtitle,
+          isCastable: false,
+          unsupportedReason: 'Local device files cannot be sent directly to a TV. Use Google Drive or a stream URL to cast.',
+        };
+      }
+      if (isCastableNetworkUrl(customSource.url)) {
+        return {
+          title: displayTitle,
+          subtitle: displaySubtitle,
+          posterUrl: resolvedPosterUrl,
+          isHls: Boolean(customSource.isHls || /\.m3u8(\?|$)/i.test(customSource.url)),
+          isCastable: true,
+          directUrl: customSource.url,
+        };
+      }
+    }
+
+    return {
+      title: displayTitle,
+      subtitle: displaySubtitle,
+      isCastable: false,
+      unsupportedReason: 'This video source is not available for TV casting.',
+    };
+  }, [file, sessionId, roomMedia, room, customSource, resolvedPosterUrl, displayTitle, displaySubtitle]);
+
+  const remoteCast = useRemoteCast({
+    videoRef,
+    descriptor: castDescriptor,
+    activeSubId,
+    onRemoteEnded: () => {
+      if (file && onSaveProgress && knownDuration > 0) {
+        onSaveProgress(file.id, knownDuration, knownDuration, true);
+      }
+      if (nextEpisode && settings.autoplayNext) {
+        setNextCountdown(10);
+      }
+    },
+    onDisconnectResume: (posSec) => {
+      const video = videoRef.current;
+      if (video && posSec > 0) {
+        if (isTranscodeMode) {
+          setTranscodeStartSec(posSec);
+          setCurrentTime(0);
+        } else {
+          video.currentTime = Math.min(posSec, Math.max(0, (video.duration || knownDuration || posSec)));
+          setCurrentTime(posSec);
+        }
+      }
+    },
+  });
+
+  // Pause local <video> element whenever Chromecast takes over to prevent double audio
+  useEffect(() => {
+    if (remoteCast.castConnected && videoRef.current && !videoRef.current.paused) {
+      videoRef.current.pause();
+    }
+  }, [remoteCast.castConnected]);
+
+  // If user switches episodes while casting to Chromecast, automatically load the new episode on TV
+  const prevCastFileIdRef = useRef<string | undefined>(file?.id);
+  useEffect(() => {
+    if (
+      remoteCast.castConnected &&
+      file?.id &&
+      prevCastFileIdRef.current &&
+      prevCastFileIdRef.current !== file.id
+    ) {
+      const resumeStart =
+        initialProgress && initialProgress.positionSec >= 10 && !initialProgress.completed
+          ? initialProgress.positionSec
+          : 0;
+      void remoteCast.startChromecast(resumeStart, 'direct');
+    }
+    prevCastFileIdRef.current = file?.id;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [file?.id, remoteCast.castConnected]);
 
   // Reset state when switching Drive file / episode
   useEffect(() => {
@@ -497,14 +664,26 @@ export function CinemaPlayer({
     if (videoRef.current) videoRef.current.playbackRate = speed;
   }, [speed]);
 
-  // Save watch progress locally for Drive files
+  // Save watch progress locally for Drive files (supports both local video and Chromecast TV playback)
   useEffect(() => {
     if (!file || !onSaveProgress) return;
     const persist = () => {
       const video = videoRef.current;
-      if (!video) return;
-      const effPos = isTranscodeMode ? transcodeStartSec + video.currentTime : video.currentTime;
-      const effDur = knownDuration > 0 ? knownDuration : (Number.isFinite(video.duration) ? video.duration : 0);
+      const effPos = remoteCast.castConnected
+        ? remoteCast.remoteTime
+        : video
+        ? isTranscodeMode
+          ? transcodeStartSec + video.currentTime
+          : video.currentTime
+        : 0;
+      const effDur =
+        remoteCast.castConnected && remoteCast.remoteDuration > 0
+          ? remoteCast.remoteDuration
+          : knownDuration > 0
+          ? knownDuration
+          : video && Number.isFinite(video.duration)
+          ? video.duration
+          : 0;
       if (effPos >= 3 && effDur > 0) {
         onSaveProgress(file.id, effPos, effDur, effPos / effDur >= 0.92);
       }
@@ -514,7 +693,16 @@ export function CinemaPlayer({
       window.clearInterval(interval);
       persist();
     };
-  }, [file, onSaveProgress, isTranscodeMode, transcodeStartSec, knownDuration]);
+  }, [
+    file,
+    onSaveProgress,
+    isTranscodeMode,
+    transcodeStartSec,
+    knownDuration,
+    remoteCast.castConnected,
+    remoteCast.remoteTime,
+    remoteCast.remoteDuration,
+  ]);
 
   // Autoplay next episode countdown
   useEffect(() => {
@@ -526,6 +714,46 @@ export function CinemaPlayer({
     const timer = window.setTimeout(() => setNextCountdown((v) => (v !== null ? v - 1 : null)), 1000);
     return () => window.clearTimeout(timer);
   }, [nextCountdown, nextEpisode, item, onPlayEpisode]);
+
+  // Fetch verified skip markers (IntroDB + TheIntroDB) when IMDb ID is known
+  const segmentLookupKey = `${imdbId || ''}:${item?.kind || ''}:${file?.id || ''}:${episode?.seasonNumber || 0}:${episode?.episodeNumber || 0}`;
+  useEffect(() => {
+    setSegments(null);
+    setUndoSkip(null);
+    setDismissedMovieRecs(false);
+    setMovieEnded(false);
+    setNextCountdown(null);
+    hasAutoSkippedIntroRef.current = false;
+    hasAutoSkippedRecapRef.current = false;
+    dismissedOutroRef.current = false;
+    triggeredOutroCountdownRef.current = false;
+
+    if (!imdbId || !item || !file || isGuestMode) return;
+    const isMovie = item.kind === 'movie';
+    if (!isMovie && (!episode || episode.seasonNumber < 1 || episode.episodeNumber < 1)) return;
+
+    const controller = new AbortController();
+    void lookupMediaSegments({
+      imdbId,
+      isMovie,
+      season: isMovie ? undefined : episode?.seasonNumber,
+      episode: isMovie ? undefined : episode?.episodeNumber,
+      signal: controller.signal,
+    }).then((res) => {
+      if (!controller.signal.aborted && res?.found) {
+        setSegments(res);
+      }
+    });
+
+    return () => controller.abort();
+  }, [segmentLookupKey, imdbId, item, file, episode, isGuestMode]);
+
+  // Auto-dismiss Undo Skip toast after 5 seconds
+  useEffect(() => {
+    if (!undoSkip) return;
+    const t = window.setTimeout(() => setUndoSkip(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [undoSkip]);
 
   // ===== Watch Together WebSocket lifecycle =====
   const emitPlaybackState = useCallback(
@@ -830,6 +1058,10 @@ export function CinemaPlayer({
   }, [isPlaying, openMenu, showEpisodeDrawer]);
 
   const togglePlay = () => {
+    if (remoteCast.castConnected) {
+      remoteCast.castTogglePlay();
+      return;
+    }
     const video = videoRef.current;
     if (!video) return;
     if (video.paused) {
@@ -840,9 +1072,18 @@ export function CinemaPlayer({
   };
 
   const seekToTime = (targetSec: number) => {
+    const dur = remoteCast.castConnected
+      ? remoteCast.remoteDuration || knownDuration || 86400
+      : knownDuration || 86400;
+    const clamped = Math.min(dur, Math.max(0, targetSec));
+    if (remoteCast.castConnected) {
+      void remoteCast.castSeekTo(clamped);
+      emitPlaybackState(!remoteCast.remoteIsPaused, clamped);
+      revealControls();
+      return;
+    }
     const video = videoRef.current;
     if (!video) return;
-    const clamped = Math.min(knownDuration || 86400, Math.max(0, targetSec));
     if (isTranscodeMode) {
       setTranscodeStartSec(clamped);
       setCurrentTime(0);
@@ -856,11 +1097,19 @@ export function CinemaPlayer({
   };
 
   const seekBy = (delta: number) => {
-    const cur = isTranscodeMode ? transcodeStartSec + currentTime : currentTime;
+    const cur = remoteCast.castConnected
+      ? remoteCast.remoteTime
+      : isTranscodeMode
+      ? transcodeStartSec + currentTime
+      : currentTime;
     seekToTime(cur + delta);
   };
 
   const toggleMute = () => {
+    if (remoteCast.castConnected) {
+      remoteCast.castToggleMute();
+      return;
+    }
     const video = videoRef.current;
     if (!video) return;
     const next = !isMuted;
@@ -916,7 +1165,9 @@ export function CinemaPlayer({
           break;
         case 'arrowup':
           e.preventDefault();
-          if (videoRef.current) {
+          if (remoteCast.castConnected) {
+            remoteCast.castSetVolume(Math.min(1, remoteCast.remoteVolume + 0.1));
+          } else if (videoRef.current) {
             const v = Math.min(1, volume + 0.1);
             setVolume(v);
             setIsMuted(false);
@@ -926,7 +1177,9 @@ export function CinemaPlayer({
           break;
         case 'arrowdown':
           e.preventDefault();
-          if (videoRef.current) {
+          if (remoteCast.castConnected) {
+            remoteCast.castSetVolume(Math.max(0, remoteCast.remoteVolume - 0.1));
+          } else if (videoRef.current) {
             const v = Math.max(0, volume - 0.1);
             setVolume(v);
             videoRef.current.volume = v;
@@ -938,6 +1191,13 @@ export function CinemaPlayer({
         case 'f':
           toggleFullscreen();
           break;
+        case 's': {
+          if (activeSkipPrompt && activeSkipPrompt.endSec !== null) {
+            e.preventDefault();
+            triggerSkipSegment(activeSkipPrompt.kind, activeSkipPrompt.endSec, false);
+          }
+          break;
+        }
         case 'escape':
           if (openMenu !== 'none' || showEpisodeDrawer) {
             setOpenMenu('none');
@@ -955,7 +1215,21 @@ export function CinemaPlayer({
       document.body.style.overflow = '';
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [volume, isMuted, openMenu, showEpisodeDrawer, currentTime, transcodeStartSec, isTranscodeMode, isPlaying]);
+  }, [
+    volume,
+    isMuted,
+    openMenu,
+    showEpisodeDrawer,
+    currentTime,
+    transcodeStartSec,
+    isTranscodeMode,
+    isPlaying,
+    remoteCast.castConnected,
+    remoteCast.remoteVolume,
+    remoteCast.remoteTime,
+    segments,
+    knownDuration,
+  ]);
 
   const handleVideoError = async () => {
     setIsBuffering(false);
@@ -994,13 +1268,166 @@ export function CinemaPlayer({
     setOpenMenu('none');
   };
 
-  const effectiveTime = isTranscodeMode ? transcodeStartSec + currentTime : currentTime;
-  const effectiveDuration = knownDuration > 0 ? knownDuration : Math.max(effectiveTime, 0);
+  const effectivePlaying = remoteCast.castConnected ? !remoteCast.remoteIsPaused : isPlaying;
+  const effectiveMuted = remoteCast.castConnected ? remoteCast.remoteMuted : isMuted;
+  const effectiveVolume = remoteCast.castConnected ? remoteCast.remoteVolume : volume;
+  const effectiveTime = remoteCast.castConnected
+    ? remoteCast.remoteTime
+    : isTranscodeMode
+    ? transcodeStartSec + currentTime
+    : currentTime;
+  const effectiveDuration =
+    remoteCast.castConnected && remoteCast.castMode === 'direct' && remoteCast.remoteDuration > 0
+      ? remoteCast.remoteDuration
+      : knownDuration > 0
+      ? knownDuration
+      : Math.max(effectiveTime, 0);
   const progressPct = effectiveDuration > 0 ? Math.min(100, (effectiveTime / effectiveDuration) * 100) : 0;
   const bufferedPct =
-    !isTranscodeMode && effectiveDuration > 0
+    !remoteCast.castConnected && !isTranscodeMode && effectiveDuration > 0
       ? Math.min(100, (bufferedEnd / effectiveDuration) * 100)
       : 0;
+
+  // Derive active verified skip prompt (strictly database-backed via IntroDB / TheIntroDB)
+  const activeSkipPrompt = useMemo(() => {
+    if (!segments || isGuestMode) return null;
+    const t = effectiveTime;
+    const dur = effectiveDuration;
+
+    if (segments.recap) {
+      const end = segments.recap.endSec ?? (dur > 0 ? dur : null);
+      if (end !== null && t >= segments.recap.startSec && t < end - 1) {
+        return {
+          kind: 'recap' as const,
+          label: 'Skip Recap',
+          endSec: end,
+          source: segments.recap.source,
+        };
+      }
+    }
+
+    if (segments.intro) {
+      const end = segments.intro.endSec ?? (dur > 0 ? dur : null);
+      if (end !== null && t >= segments.intro.startSec && t < end - 1) {
+        return {
+          kind: 'intro' as const,
+          label: 'Skip Intro',
+          endSec: end,
+          source: segments.intro.source,
+        };
+      }
+    }
+
+    return null;
+  }, [segments, isGuestMode, effectiveTime, effectiveDuration]);
+
+  const inOutroWindow = useMemo(() => {
+    if (!segments?.outro || isGuestMode) return false;
+    const t = effectiveTime;
+    const end = segments.outro.endSec ?? (effectiveDuration > 0 ? effectiveDuration : Infinity);
+    return t >= segments.outro.startSec && t < end;
+  }, [segments, isGuestMode, effectiveTime, effectiveDuration]);
+
+  const postCreditsTargetSec = useMemo(() => {
+    if (!segments?.postCredits || !inOutroWindow) return null;
+    return effectiveTime < segments.postCredits.startSec - 1
+      ? segments.postCredits.startSec
+      : null;
+  }, [segments, inOutroWindow, effectiveTime]);
+
+  const similarMovies = useMemo(() => {
+    if (!item || item.kind !== 'movie' || allItems.length <= 1) return [];
+    const moviesOnly = allItems.filter((it) => it.kind === 'movie' && it.id !== item.id);
+    const matches = getSimilarItems(item, moviesOnly, 3);
+    if (matches.length >= 3) return matches;
+    // Pad up to 3 from user's own movie library if fewer than 3 shared dimensions/genres
+    const usedIds = new Set(matches.map((m) => m.item.id));
+    const padded = [...matches];
+    for (const m of moviesOnly) {
+      if (padded.length >= 3) break;
+      if (usedIds.has(m.id)) continue;
+      usedIds.add(m.id);
+      padded.push({
+        item: m,
+        reason: m.genres[0] || m.folderPath.split(' / ')[0] || 'In your library',
+      });
+    }
+    return padded;
+  }, [item, allItems]);
+
+  const triggerSkipSegment = (kind: 'intro' | 'recap', targetEndSec: number, isAuto = false) => {
+    const returnSec = effectiveTime;
+    seekToTime(targetEndSec);
+    if (isAuto) {
+      setUndoSkip({
+        label: kind === 'recap' ? 'Skipped recap' : 'Skipped intro',
+        returnSec,
+      });
+    } else {
+      setUndoSkip(null);
+    }
+  };
+
+  // Optional auto-skip for intros & recaps (runs once per episode/movie per segment)
+  useEffect(() => {
+    if (!activeSkipPrompt || !effectivePlaying || room) return;
+    if (
+      activeSkipPrompt.kind === 'recap' &&
+      settings.autoSkipRecap &&
+      !hasAutoSkippedRecapRef.current
+    ) {
+      hasAutoSkippedRecapRef.current = true;
+      triggerSkipSegment('recap', activeSkipPrompt.endSec, true);
+    } else if (
+      activeSkipPrompt.kind === 'intro' &&
+      settings.autoSkipIntro &&
+      !hasAutoSkippedIntroRef.current
+    ) {
+      hasAutoSkippedIntroRef.current = true;
+      triggerSkipSegment('intro', activeSkipPrompt.endSec, true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSkipPrompt, effectivePlaying, settings.autoSkipIntro, settings.autoSkipRecap, room]);
+
+  // Early TV Up Next countdown when entering verified credits/outro window
+  useEffect(() => {
+    if (
+      !inOutroWindow ||
+      item?.kind !== 'series' ||
+      !nextEpisode ||
+      !settings.autoplayNext ||
+      dismissedOutroRef.current ||
+      triggeredOutroCountdownRef.current ||
+      nextCountdown !== null ||
+      room
+    ) {
+      return;
+    }
+    triggeredOutroCountdownRef.current = true;
+    setNextCountdown(10);
+  }, [inOutroWindow, item?.kind, nextEpisode, settings.autoplayNext, nextCountdown, room]);
+
+  const showMovieRecommendations = Boolean(
+    item?.kind === 'movie' &&
+      similarMovies.length > 0 &&
+      !dismissedMovieRecs &&
+      (movieEnded || inOutroWindow)
+  );
+
+  const handleStopChromecast = () => {
+    const resumeAt = remoteCast.stopChromecast();
+    const video = videoRef.current;
+    if (video && resumeAt > 0) {
+      if (isTranscodeMode) {
+        setTranscodeStartSec(resumeAt);
+        setCurrentTime(0);
+      } else {
+        video.currentTime = Math.min(resumeAt, Math.max(0, video.duration || effectiveDuration || resumeAt));
+        setCurrentTime(resumeAt);
+      }
+    }
+    setOpenMenu('none');
+  };
 
   const videoFilterCss = `brightness(${enhancements.av.brightness}) contrast(${enhancements.av.contrast}) saturate(${enhancements.av.saturation}) sepia(${enhancements.av.warmth})`;
   const subtitleCssVars = {
@@ -1039,6 +1466,8 @@ export function CinemaPlayer({
           ref={videoRef}
           autoPlay
           playsInline
+          x-webkit-airplay="allow"
+          disableRemotePlayback={false}
           crossOrigin={customSource?.sourceKind === 'url' ? undefined : 'anonymous'}
           style={{ ...subtitleCssVars, filter: videoFilterCss }}
           className="lumaire-video w-full h-full object-contain bg-black cursor-pointer"
@@ -1100,7 +1529,9 @@ export function CinemaPlayer({
             setIsPlaying(false);
             if (file && onSaveProgress) onSaveProgress(file.id, effectiveDuration, effectiveDuration, true);
             emitPlaybackState(false, effectiveDuration);
-            if (nextEpisode && settings.autoplayNext) {
+            if (item?.kind === 'movie') {
+              setMovieEnded(true);
+            } else if (nextEpisode && settings.autoplayNext) {
               setNextCountdown(10);
             }
           }}
@@ -1142,7 +1573,7 @@ export function CinemaPlayer({
         </div>
 
         {/* Buffering spinner */}
-        {(isBuffering || isProbing) && !errorMsg && (
+        {(isBuffering || isProbing) && !errorMsg && !remoteCast.castConnected && (
           <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3">
             <div className="w-11 h-11 rounded-full border-2 border-white/18 border-t-[#f2a93b] animate-spin" />
             {(isProbing || playbackMode !== 'direct') && (
@@ -1154,6 +1585,78 @@ export function CinemaPlayer({
                   : 'Compatibility stream starting…'}
               </span>
             )}
+          </div>
+        )}
+
+        {/* OLED-dark Chromecast TV stage overlay */}
+        {remoteCast.castConnected && (
+          <div
+            className="absolute inset-0 z-10 flex items-center justify-center bg-[#050505] p-6"
+            onClick={() => {
+              if (openMenu !== 'none') setOpenMenu('none');
+            }}
+          >
+            {resolvedPosterUrl && (
+              <img
+                src={resolvedPosterUrl}
+                alt=""
+                aria-hidden="true"
+                className="absolute inset-0 w-full h-full object-cover opacity-20 blur-2xl scale-105 pointer-events-none"
+              />
+            )}
+            <div className="absolute inset-0 bg-gradient-to-t from-black via-black/75 to-black/65 pointer-events-none" />
+
+            <div className="relative z-10 max-w-md w-full text-center px-4">
+              <div className="w-16 h-16 rounded-2xl bg-[#111114] border border-[#f2a93b]/35 flex items-center justify-center mx-auto mb-5 shadow-2xl">
+                <Tv className="w-7 h-7 text-[#f2a93b]" aria-hidden="true" />
+              </div>
+
+              <p className="text-xs font-medium text-[#f2a93b] tracking-wide mb-1.5">
+                {remoteCast.castConnecting
+                  ? 'Connecting to TV…'
+                  : `Casting to ${remoteCast.castDeviceName || 'TV Display'}`}
+              </p>
+              <h3 className="font-display text-2xl sm:text-3xl font-semibold text-[#f5f5f7] leading-tight">
+                {displayTitle}
+              </h3>
+              <p className="text-sm text-[#9ca3af] mt-2 truncate">{displaySubtitle}</p>
+
+              <p className="mt-4 font-mono text-xs tabular-nums text-[#b4b7bf]">
+                {remoteCast.remotePlayerState === 'BUFFERING'
+                  ? 'Buffering on TV…'
+                  : remoteCast.remoteIsPaused
+                  ? 'Paused on TV'
+                  : 'Playing on TV'}
+                {remoteCast.castMode !== 'direct'
+                  ? ` · ${remoteCast.castMode === 'audio-remux' ? 'Audio remux' : 'Compatibility mode'}`
+                  : ''}
+              </p>
+
+              {remoteCast.castError && (
+                <div className="mt-4 rounded-xl bg-[#18181d] border border-[#f2a93b]/35 px-4 py-3 text-xs text-[#e5e7eb]">
+                  {remoteCast.castError}
+                </div>
+              )}
+
+              <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+                {remoteCast.castLoadFailed && supportsTranscoding && remoteCast.castMode !== 'transcode' && (
+                  <button
+                    type="button"
+                    onClick={() => void remoteCast.castReloadMode('transcode')}
+                    className="px-4 py-2.5 rounded-lg bg-[#f2a93b] hover:bg-[#f5b95b] text-[#050505] text-xs font-semibold cursor-pointer transition-colors"
+                  >
+                    Try Compatibility Mode on TV
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleStopChromecast}
+                  className="px-4 py-2.5 rounded-lg bg-white/10 hover:bg-white/16 border border-white/12 text-xs font-medium text-[#f5f5f7] cursor-pointer transition-colors"
+                >
+                  Stop casting
+                </button>
+              </div>
+            </div>
           </div>
         )}
 
@@ -1199,7 +1702,97 @@ export function CinemaPlayer({
           </div>
         )}
 
-        {/* Autoplay Next Episode countdown card */}
+        {/* Non-blocking cast status toast when menu is closed */}
+        {remoteCast.castError && !remoteCast.castConnected && openMenu !== 'cast' && (
+          <div className="absolute right-5 sm:right-8 bottom-28 z-30 max-w-sm rounded-xl bg-[#18181d]/95 border border-[#f2a93b]/40 backdrop-blur-md px-4 py-3 shadow-2xl flex items-start gap-3">
+            <Cast className="w-4 h-4 text-[#f2a93b] shrink-0 mt-0.5" aria-hidden="true" />
+            <p className="text-xs text-[#e5e7eb] leading-relaxed flex-1">
+              {remoteCast.castError}
+            </p>
+            <button
+              type="button"
+              onClick={remoteCast.clearCastError}
+              aria-label="Dismiss cast message"
+              className="text-[#9ca3af] hover:text-[#f5f5f7] cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
+        {/* Smart Skip Prompt (Intro / Recap) — shown strictly when DB match exists */}
+        {activeSkipPrompt && !errorMsg && nextCountdown === null && !showMovieRecommendations && (
+          <div className="absolute right-6 bottom-28 z-30 flex flex-col items-end gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                triggerSkipSegment(activeSkipPrompt.kind, activeSkipPrompt.endSec, false)
+              }
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#111114]/92 hover:bg-[#f2a93b] text-[#f5f5f7] hover:text-[#050505] border border-white/18 hover:border-[#f2a93b] backdrop-blur-md shadow-2xl text-sm font-semibold transition-all duration-150 cursor-pointer"
+            >
+              <SkipForward className="w-4 h-4" aria-hidden="true" />
+              {activeSkipPrompt.label}
+              <span className="ml-1 px-1.5 py-0.5 rounded bg-white/12 text-[10px] font-mono opacity-80">
+                S
+              </span>
+            </button>
+          </div>
+        )}
+
+        {/* Auto-skip Undo toast (5s) */}
+        {undoSkip && !activeSkipPrompt && (
+          <div className="absolute left-6 bottom-28 z-30 inline-flex items-center gap-3 px-4 py-2.5 rounded-xl bg-[#18181d]/95 border border-white/14 backdrop-blur-md shadow-2xl">
+            <span className="text-xs text-[#e5e7eb] font-medium">{undoSkip.label}</span>
+            <button
+              type="button"
+              onClick={() => {
+                seekToTime(undoSkip.returnSec);
+                if (undoSkip.label.toLowerCase().includes('recap')) {
+                  hasAutoSkippedRecapRef.current = true;
+                } else {
+                  hasAutoSkippedIntroRef.current = true;
+                }
+                setUndoSkip(null);
+              }}
+              className="text-xs font-semibold text-[#f2a93b] hover:text-[#f5b95b] cursor-pointer"
+            >
+              Undo
+            </button>
+          </div>
+        )}
+
+        {/* Manual Skip Credits / Next Episode button when inside verified outro and countdown isn't running */}
+        {inOutroWindow &&
+          item?.kind === 'series' &&
+          nextEpisode &&
+          item &&
+          onPlayEpisode &&
+          nextCountdown === null &&
+          !errorMsg && (
+            <button
+              type="button"
+              onClick={() => onPlayEpisode(item, nextEpisode)}
+              className="absolute right-6 bottom-28 z-30 inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#f2a93b] hover:bg-[#f5b95b] text-[#050505] shadow-2xl text-sm font-semibold transition-colors cursor-pointer"
+            >
+              <SkipForward className="w-4 h-4" aria-hidden="true" />
+              Next episode · S{String(nextEpisode.seasonNumber).padStart(2, '0')}E
+              {String(nextEpisode.episodeNumber).padStart(2, '0')}
+            </button>
+          )}
+
+        {/* Skip to Post-Credits button for movies when verified post-credits timestamp exists */}
+        {postCreditsTargetSec !== null && !showMovieRecommendations && !errorMsg && (
+          <button
+            type="button"
+            onClick={() => seekToTime(postCreditsTargetSec)}
+            className="absolute right-6 bottom-28 z-30 inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#111114]/92 hover:bg-[#f2a93b] text-[#f5f5f7] hover:text-[#050505] border border-white/18 hover:border-[#f2a93b] backdrop-blur-md shadow-2xl text-sm font-semibold transition-colors cursor-pointer"
+          >
+            <SkipForward className="w-4 h-4" aria-hidden="true" />
+            Skip to Post-Credits
+          </button>
+        )}
+
+        {/* Autoplay Next Episode countdown card (TV Series) */}
         {nextCountdown !== null && nextEpisode && item && onPlayEpisode && (
           <div className="absolute right-6 bottom-28 z-30 w-80 rounded-2xl bg-[#111114]/95 border border-white/12 backdrop-blur-md p-5 shadow-2xl">
             <p className="text-xs text-[#f2a93b] font-medium mb-1 tabular-nums">
@@ -1220,11 +1813,97 @@ export function CinemaPlayer({
               </button>
               <button
                 type="button"
-                onClick={() => setNextCountdown(null)}
+                onClick={() => {
+                  dismissedOutroRef.current = true;
+                  setNextCountdown(null);
+                }}
                 className="px-3.5 py-2 rounded-lg bg-white/10 hover:bg-white/16 text-xs text-[#f5f5f7] cursor-pointer"
               >
                 Cancel
               </button>
+            </div>
+          </div>
+        )}
+
+        {/* End-of-movie 3 similar movies panel (NO autoplay countdown) */}
+        {showMovieRecommendations && !errorMsg && (
+          <div className="absolute right-5 sm:right-8 bottom-28 z-30 w-[min(92vw,420px)] rounded-2xl bg-[#111114]/95 border border-white/14 backdrop-blur-md p-4 sm:p-5 shadow-2xl">
+            <div className="flex items-start justify-between gap-3 mb-3.5">
+              <div>
+                <p className="text-[11px] font-medium text-[#f2a93b] tracking-wide">
+                  Watch next from your library
+                </p>
+                <h3 className="font-display text-base font-semibold text-[#f5f5f7]">
+                  Similar movies
+                </h3>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {postCreditsTargetSec !== null && (
+                  <button
+                    type="button"
+                    onClick={() => seekToTime(postCreditsTargetSec)}
+                    className="px-2.5 py-1 rounded-md bg-white/10 hover:bg-[#f2a93b] text-[11px] font-medium text-[#f5f5f7] hover:text-[#050505] transition-colors cursor-pointer"
+                  >
+                    Post-credits
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setDismissedMovieRecs(true)}
+                  aria-label="Dismiss suggestions"
+                  className="w-7 h-7 rounded-full bg-white/8 hover:bg-white/16 flex items-center justify-center text-[#9ca3af] hover:text-[#f5f5f7] cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-2.5">
+              {similarMovies.map(({ item: sim, reason }) => {
+                if (sim.kind !== 'movie') return null;
+                const simArt = artworkMap[sim.id];
+                const simThumb = simArt?.posterUrl || simArt?.backdropUrl;
+                return (
+                  <button
+                    key={sim.id}
+                    type="button"
+                    onClick={() => {
+                      if (onPlayItem) {
+                        onPlayItem(sim, sim.file);
+                      }
+                    }}
+                    className="w-full flex items-center gap-3 p-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.1] border border-white/6 hover:border-[#f2a93b]/40 text-left transition-colors group/rec cursor-pointer"
+                  >
+                    <div className="w-11 h-16 rounded-md overflow-hidden bg-[#18181d] shrink-0">
+                      {simThumb ? (
+                        <img
+                          src={simThumb}
+                          alt={sim.title}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <div className="w-full h-full flex items-center justify-center text-[#71717a] text-[10px]">
+                          <Play className="w-3.5 h-3.5" aria-hidden="true" />
+                        </div>
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="font-display text-sm font-semibold text-[#f5f5f7] truncate group-hover/rec:text-[#f2a93b] transition-colors">
+                        {sim.title}
+                      </p>
+                      <p className="text-[11px] text-[#9ca3af] truncate tabular-nums mt-0.5">
+                        {[sim.year || simArt?.year, formatDuration(sim.durationSec), reason]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </p>
+                    </div>
+                    <div className="w-8 h-8 rounded-full bg-white/8 group-hover/rec:bg-[#f2a93b] text-[#f5f5f7] group-hover/rec:text-[#050505] flex items-center justify-center shrink-0 transition-colors">
+                      <Play className="w-3.5 h-3.5 fill-current ml-0.5" aria-hidden="true" />
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           </div>
         )}
@@ -1262,6 +1941,16 @@ export function CinemaPlayer({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {remoteCast.airplayActive && (
+              <button
+                type="button"
+                onClick={() => void remoteCast.openAirPlayPicker()}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#f2a93b]/18 border border-[#f2a93b]/40 text-xs font-medium text-[#f2a93b] cursor-pointer whitespace-nowrap"
+              >
+                <Tv className="w-3.5 h-3.5" aria-hidden="true" />
+                AirPlay active
+              </button>
+            )}
             {(canShareInRoom || room) && (
               <button
                 type="button"
@@ -1306,8 +1995,8 @@ export function CinemaPlayer({
 
         {/* Bottom control deck */}
         <div
-          className={`absolute bottom-0 inset-x-0 z-10 px-5 sm:px-8 pb-6 pt-16 bg-gradient-to-t from-black/94 via-black/58 to-transparent transition-opacity duration-200 ${
-            showControls ? 'opacity-100' : 'opacity-0 pointer-events-none'
+          className={`absolute bottom-0 inset-x-0 z-20 px-5 sm:px-8 pb-6 pt-16 bg-gradient-to-t from-black/94 via-black/58 to-transparent transition-opacity duration-200 ${
+            showControls || remoteCast.castConnected ? 'opacity-100' : 'opacity-0 pointer-events-none'
           }`}
           onClick={(e) => e.stopPropagation()}
         >
@@ -1331,7 +2020,7 @@ export function CinemaPlayer({
               value={Math.min(effectiveTime, effectiveDuration || 100)}
               aria-label="Seek timeline"
               onChange={(e) => seekToTime(Number(e.target.value))}
-              className="lumaire-range w-full relative z-10"
+              className="lumaire-range lumaire-range-bare w-full relative z-10"
             />
           </div>
 
@@ -1340,10 +2029,10 @@ export function CinemaPlayer({
               <button
                 type="button"
                 onClick={togglePlay}
-                aria-label={isPlaying ? 'Pause' : 'Play'}
+                aria-label={effectivePlaying ? 'Pause' : 'Play'}
                 className="w-10 h-10 rounded-full bg-[#f2a93b] hover:bg-[#f5b95b] text-[#050505] flex items-center justify-center transition-colors cursor-pointer shrink-0"
               >
-                {isPlaying ? (
+                {effectivePlaying ? (
                   <Pause className="w-4 h-4 fill-current" aria-hidden="true" />
                 ) : (
                   <Play className="w-4 h-4 fill-current ml-0.5" aria-hidden="true" />
@@ -1371,33 +2060,47 @@ export function CinemaPlayer({
                 <button
                   type="button"
                   onClick={toggleMute}
-                  aria-label={isMuted ? 'Unmute' : 'Mute'}
+                  aria-label={effectiveMuted ? 'Unmute' : 'Mute'}
                   className="p-2 rounded-full hover:bg-white/12 text-[#f5f5f7] cursor-pointer"
                 >
-                  {isMuted || volume === 0 ? (
+                  {effectiveMuted || effectiveVolume === 0 ? (
                     <VolumeX className="w-4 h-4" aria-hidden="true" />
                   ) : (
                     <Volume2 className="w-4 h-4" aria-hidden="true" />
                   )}
                 </button>
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  value={isMuted ? 0 : volume}
-                  aria-label="Volume"
-                  onChange={(e) => {
-                    const v = Number(e.target.value);
-                    setVolume(v);
-                    setIsMuted(v === 0);
-                    if (videoRef.current) {
-                      videoRef.current.volume = v;
-                      videoRef.current.muted = v === 0;
-                    }
-                  }}
-                  className="lumaire-range w-20 bg-white/25 h-1 rounded-full"
-                />
+                <div className="relative w-20 h-5 flex items-center">
+                  <div className="absolute inset-x-0 h-[4px] rounded-full bg-white/25 overflow-hidden pointer-events-none">
+                    <div
+                      className="absolute inset-y-0 left-0 bg-[#f2a93b]"
+                      style={{
+                        width: `${Math.round((effectiveMuted ? 0 : effectiveVolume) * 100)}%`,
+                      }}
+                    />
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={effectiveMuted ? 0 : effectiveVolume}
+                    aria-label="Volume"
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      if (remoteCast.castConnected) {
+                        remoteCast.castSetVolume(v);
+                      } else {
+                        setVolume(v);
+                        setIsMuted(v === 0);
+                        if (videoRef.current) {
+                          videoRef.current.volume = v;
+                          videoRef.current.muted = v === 0;
+                        }
+                      }
+                    }}
+                    className="lumaire-range lumaire-range-bare w-full relative z-10"
+                  />
+                </div>
               </div>
 
               <span className="ml-1 font-mono text-xs tabular-nums text-[#d1d5db] whitespace-nowrap">
@@ -1477,7 +2180,10 @@ export function CinemaPlayer({
                     <div className="space-y-1 max-h-36 overflow-y-auto">
                       <button
                         type="button"
-                        onClick={() => setActiveSubId('off')}
+                        onClick={() => {
+                          setActiveSubId('off');
+                          if (remoteCast.castConnected) remoteCast.castSelectSubtitle('off');
+                        }}
                         className={`w-full px-3 py-1.5 rounded-lg text-left text-xs cursor-pointer ${
                           activeSubId === 'off' ? 'bg-[#f2a93b]/15 text-[#f2a93b]' : 'text-[#f5f5f7] hover:bg-white/8'
                         }`}
@@ -1488,7 +2194,10 @@ export function CinemaPlayer({
                         <button
                           key={sub.id}
                           type="button"
-                          onClick={() => setActiveSubId(sub.id)}
+                          onClick={() => {
+                            setActiveSubId(sub.id);
+                            if (remoteCast.castConnected) remoteCast.castSelectSubtitle(sub.id);
+                          }}
                           className={`w-full px-3 py-1.5 rounded-lg text-left text-xs truncate cursor-pointer ${
                             activeSubId === sub.id ? 'bg-[#f2a93b]/15 text-[#f2a93b]' : 'text-[#f5f5f7] hover:bg-white/8'
                           }`}
@@ -1767,6 +2476,136 @@ export function CinemaPlayer({
                         {s}×
                       </button>
                     ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Cast to TV (Chromecast & AirPlay) */}
+              <div className="relative">
+                <button
+                  type="button"
+                  aria-label={
+                    remoteCast.castConnected
+                      ? `Casting to ${remoteCast.castDeviceName}`
+                      : remoteCast.airplayActive
+                      ? 'AirPlay active'
+                      : 'Cast to TV'
+                  }
+                  onClick={() => {
+                    remoteCast.clearCastError();
+                    setOpenMenu((m) => (m === 'cast' ? 'none' : 'cast'));
+                  }}
+                  className={`p-2 rounded-lg hover:bg-white/12 transition-colors cursor-pointer ${
+                    remoteCast.isCastingAny ? 'text-[#f2a93b]' : 'text-[#f5f5f7]'
+                  }`}
+                  title="Cast to TV (Chromecast & AirPlay)"
+                >
+                  <Cast className="w-4 h-4" aria-hidden="true" />
+                </button>
+                {openMenu === 'cast' && (
+                  <div className="absolute right-0 bottom-full mb-2 w-72 rounded-xl bg-[#18181d] border border-white/12 shadow-2xl p-3 z-30 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-medium text-[#f5f5f7]">Cast to TV</span>
+                      {remoteCast.isCastingAny && (
+                        <span className="text-[11px] font-medium text-[#f2a93b]">Connected</span>
+                      )}
+                    </div>
+
+                    {!castDescriptor.isCastable ? (
+                      <p className="text-[11px] text-[#9ca3af] leading-relaxed">
+                        {castDescriptor.unsupportedReason}
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {/* Chromecast */}
+                        <button
+                          type="button"
+                          disabled={remoteCast.castConnecting}
+                          onClick={() => {
+                            if (remoteCast.castConnected) {
+                              handleStopChromecast();
+                            } else {
+                              setOpenMenu('none');
+                              void remoteCast.startChromecast(effectiveTime, playbackMode);
+                            }
+                          }}
+                          className={`w-full px-3 py-2.5 rounded-lg text-left transition-colors cursor-pointer flex items-center justify-between gap-2 ${
+                            remoteCast.castConnected
+                              ? 'bg-[#f2a93b]/16 border border-[#f2a93b]/40 text-[#f2a93b]'
+                              : 'bg-white/4 hover:bg-white/10 text-[#f5f5f7] border border-transparent'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <p className="text-xs font-medium flex items-center gap-2">
+                              <Cast className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              {remoteCast.castConnected ? 'Stop Chromecast' : 'Chromecast'}
+                            </p>
+                            <p className="text-[11px] text-[#9ca3af] mt-0.5 truncate">
+                              {remoteCast.castConnected
+                                ? remoteCast.castDeviceName || 'TV Display'
+                                : remoteCast.castConnecting
+                                ? 'Connecting…'
+                                : remoteCast.chromecastAvailable
+                                ? 'Beam to a Google Cast display'
+                                : remoteCast.castSdkReady
+                                ? 'No Chromecast found on network'
+                                : 'Open in Chrome on HTTPS to cast'}
+                            </p>
+                          </div>
+                        </button>
+
+                        {/* AirPlay / Remote Playback */}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenMenu('none');
+                            void remoteCast.openAirPlayPicker();
+                          }}
+                          className={`w-full px-3 py-2.5 rounded-lg text-left transition-colors cursor-pointer flex items-center justify-between gap-2 ${
+                            remoteCast.airplayActive
+                              ? 'bg-[#f2a93b]/16 border border-[#f2a93b]/40 text-[#f2a93b]'
+                              : 'bg-white/4 hover:bg-white/10 text-[#f5f5f7] border border-transparent'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <p className="text-xs font-medium flex items-center gap-2">
+                              <Tv className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              {remoteCast.airplayActive ? 'Switch AirPlay device' : 'AirPlay'}
+                            </p>
+                            <p className="text-[11px] text-[#9ca3af] mt-0.5 truncate">
+                              {remoteCast.airplayActive
+                                ? 'Currently playing wirelessly'
+                                : remoteCast.airplayAvailable
+                                ? 'Send to Apple TV or AirPlay 2'
+                                : 'Available in Safari on Apple devices'}
+                            </p>
+                          </div>
+                        </button>
+
+                        {remoteCast.castConnected && supportsTranscoding && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOpenMenu('none');
+                              const nextMode: PlaybackMode =
+                                remoteCast.castMode === 'direct' ? 'transcode' : 'direct';
+                              void remoteCast.castReloadMode(nextMode);
+                            }}
+                            className="w-full px-3 py-2 rounded-lg text-left text-[11px] text-[#d1d5db] hover:bg-white/8 transition-colors cursor-pointer"
+                          >
+                            {remoteCast.castMode === 'direct'
+                              ? 'Switch TV to Compatibility Mode (MKV/HEVC)'
+                              : 'Switch TV back to Direct Stream'}
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {remoteCast.castError && (
+                      <p className="text-[11px] text-[#f2a93b] leading-relaxed pt-1 border-t border-white/8">
+                        {remoteCast.castError}
+                      </p>
+                    )}
                   </div>
                 )}
               </div>

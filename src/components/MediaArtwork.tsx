@@ -9,8 +9,10 @@ interface MediaArtworkProps {
   year?: number;
   externalUrl?: string | null;
   className?: string;
+  imgClassName?: string;
   variant?: 'card' | 'hero' | 'compact' | 'poster';
   onColorExtracted?: (rgb: string) => void;
+  onImageDimensions?: (dims: { width: number; height: number; isExternal: boolean }) => void;
 }
 
 const FALLBACK_PALETTES = [
@@ -38,8 +40,10 @@ export function MediaArtwork({
   year,
   externalUrl,
   className = '',
+  imgClassName = '',
   variant = 'card',
   onColorExtracted,
+  onImageDimensions,
 }: MediaArtworkProps) {
   const imgRef = useRef<HTMLImageElement | null>(null);
   const [loadedSrc, setLoadedSrc] = useState<string | null>(null);
@@ -112,12 +116,22 @@ export function MediaArtwork({
     if (img && img.complete && img.naturalWidth > 0) {
       setLoadedSrc(activeSrc);
       extractColor(img);
+      onImageDimensions?.({
+        width: img.naturalWidth,
+        height: img.naturalHeight,
+        isExternal: Boolean(externalUrl && activeSrc === externalUrl),
+      });
     }
-  }, [activeSrc, extractColor]);
+  }, [activeSrc, externalUrl, extractColor, onImageDimensions]);
 
   const handleLoad = (e: React.SyntheticEvent<HTMLImageElement>) => {
     if (activeSrc) setLoadedSrc(activeSrc);
     extractColor(e.currentTarget);
+    onImageDimensions?.({
+      width: e.currentTarget.naturalWidth,
+      height: e.currentTarget.naturalHeight,
+      isExternal: Boolean(externalUrl && activeSrc === externalUrl),
+    });
   };
 
   const handleError = () => {
@@ -150,7 +164,7 @@ export function MediaArtwork({
             onLoad={handleLoad}
             onError={handleError}
             className={`w-full h-full object-cover transition-opacity duration-300 ${
-              variant === 'poster' ? 'object-top' : 'object-center'
+              imgClassName || (variant === 'poster' ? 'object-top' : 'object-center')
             } ${loaded ? 'opacity-100' : 'opacity-0'}`}
           />
         </>

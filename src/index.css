@@ -139,6 +139,21 @@ input[type="range"].lumaire-range {
 input[type="range"].lumaire-range::-webkit-slider-runnable-track {
   height: 4px;
   border-radius: 999px;
+  background: rgba(255, 255, 255, 0.24);
+}
+
+input[type="range"].lumaire-range.lumaire-range-bare::-webkit-slider-runnable-track {
+  background: transparent;
+}
+
+input[type="range"].lumaire-range::-moz-range-track {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.24);
+}
+
+input[type="range"].lumaire-range.lumaire-range-bare::-moz-range-track {
+  background: transparent;
 }
 
 input[type="range"].lumaire-range::-webkit-slider-thumb {
@@ -195,6 +210,10 @@ input[type="range"].lumaire-range::-moz-range-thumb {
     animation: none;
     opacity: 1;
   }
+  .lumaire-hero-progress {
+    animation: none;
+    transform: scaleX(1);
+  }
   * {
     scroll-behavior: auto !important;
     transition-duration: 0.01ms !important;
@@ -239,4 +258,19 @@ video.lumaire-video::cue {
 .lumaire-reaction-float {
   animation: lumaire-float-reaction 2.8s cubic-bezier(0.16, 1, 0.3, 1) forwards;
   will-change: transform, opacity;
+}
+
+/* Spotlight carousel 8s progress bar fill */
+@keyframes lumaire-hero-fill {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+.lumaire-hero-progress {
+  animation: lumaire-hero-fill 8s linear forwards;
+  will-change: transform;
 }

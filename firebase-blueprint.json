@@ -1,0 +1,456 @@
+{
+  "entities": {
+    "UserPreferences": {
+      "title": "UserPreferences",
+      "description": "Synced playback defaults, subtitle and audio/picture enhancements, and selected Google Drive folders for a single user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owning user."
+        },
+        "schemaVersion": {
+          "type": "number",
+          "description": "Schema version integer."
+        },
+        "autoplayNext": {
+          "type": "boolean",
+          "description": "Autoplay next episode flag."
+        },
+        "defaultSpeed": {
+          "type": "number",
+          "description": "Default playback rate between 0.25 and 4."
+        },
+        "rememberSubtitles": {
+          "type": "boolean",
+          "description": "Auto-load sidecar subtitles."
+        },
+        "subtitleSize": {
+          "type": "string",
+          "enum": ["sm", "md", "lg", "xl"],
+          "description": "Subtitle font size preset."
+        },
+        "subtitleColor": {
+          "type": "string",
+          "enum": ["#ffffff", "#f2a93b", "#e5e7eb", "#93c5fd"],
+          "description": "Subtitle foreground hex color."
+        },
+        "subtitleBgOpacity": {
+          "type": "string",
+          "enum": ["none", "soft", "solid"],
+          "description": "Subtitle background box opacity preset."
+        },
+        "subtitleDelaySec": {
+          "type": "number",
+          "description": "Subtitle offset in seconds between -30 and 30."
+        },
+        "audioBoost": {
+          "type": "number",
+          "description": "Audio gain boost between 1 and 2.5."
+        },
+        "stereoPan": {
+          "type": "number",
+          "description": "Stereo pan between -1 and 1."
+        },
+        "brightness": {
+          "type": "number",
+          "description": "Video brightness between 0.5 and 1.8."
+        },
+        "contrast": {
+          "type": "number",
+          "description": "Video contrast between 0.5 and 1.8."
+        },
+        "saturation": {
+          "type": "number",
+          "description": "Video saturation between 0 and 2."
+        },
+        "warmth": {
+          "type": "number",
+          "description": "Video warmth tint between 0 and 0.6."
+        },
+        "connectedFolders": {
+          "type": "array",
+          "description": "Bounded list (max 50) of connected Google Drive folder metadata objects."
+        },
+        "updatedAt": {
+          "type": "number",
+          "description": "Client sync timestamp in epoch milliseconds."
+        },
+        "serverUpdatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Authoritative Firestore server timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "schemaVersion",
+        "autoplayNext",
+        "defaultSpeed",
+        "rememberSubtitles",
+        "subtitleSize",
+        "subtitleColor",
+        "subtitleBgOpacity",
+        "subtitleDelaySec",
+        "audioBoost",
+        "stereoPan",
+        "brightness",
+        "contrast",
+        "saturation",
+        "warmth",
+        "connectedFolders",
+        "updatedAt",
+        "serverUpdatedAt"
+      ]
+    },
+    "WatchProgressRecord": {
+      "title": "WatchProgressRecord",
+      "description": "Per-video resume position and completion flag, enriched with optional series context for mobile Continue Watching.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fileId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "positionSec": {
+          "type": "number"
+        },
+        "durationSec": {
+          "type": "number"
+        },
+        "completed": {
+          "type": "boolean"
+        },
+        "mediaKind": {
+          "type": "string",
+          "enum": ["movie", "series"]
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "itemKey": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "seriesKey": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "seasonNumber": {
+          "type": "number"
+        },
+        "episodeNumber": {
+          "type": "number"
+        },
+        "episodeTitle": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "updatedAt": {
+          "type": "number"
+        },
+        "serverUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "fileId",
+        "positionSec",
+        "durationSec",
+        "completed",
+        "updatedAt",
+        "serverUpdatedAt"
+      ]
+    },
+    "SeriesStateRecord": {
+      "title": "SeriesStateRecord",
+      "description": "Compact per-series rollup tracking last watched and next up episode for fast mobile Up Next shelves.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "seriesKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "seriesTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "lastFileId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "lastSeason": {
+          "type": "number"
+        },
+        "lastEpisode": {
+          "type": "number"
+        },
+        "nextFileId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "nextSeason": {
+          "type": "number"
+        },
+        "nextEpisode": {
+          "type": "number"
+        },
+        "completedCount": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        },
+        "serverUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "seriesKey",
+        "seriesTitle",
+        "completedCount",
+        "updatedAt",
+        "serverUpdatedAt"
+      ]
+    },
+    "CollectionRecord": {
+      "title": "CollectionRecord",
+      "description": "User-curated movie/series collection with soft-delete tombstone support for cross-device sync.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "itemIds": {
+          "type": "array",
+          "description": "Bounded list (max 250) of library item IDs."
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        },
+        "deleted": {
+          "type": "boolean"
+        },
+        "serverUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "id",
+        "name",
+        "itemIds",
+        "createdAt",
+        "updatedAt",
+        "deleted",
+        "serverUpdatedAt"
+      ]
+    },
+    "ItemMetaRecord": {
+      "title": "ItemMetaRecord",
+      "description": "Custom user metadata edits and Dimensions tags (pace, mood, complexity) per movie or series.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "itemId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "year": {
+          "type": "number"
+        },
+        "overview": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "directorNote": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "genres": {
+          "type": "array",
+          "description": "Bounded list (max 20) of genre labels."
+        },
+        "pace": {
+          "type": "string",
+          "enum": ["Contemplative", "Steady", "Brisk"]
+        },
+        "mood": {
+          "type": "string",
+          "enum": ["Light", "Warm", "Atmospheric", "Intense"]
+        },
+        "complexity": {
+          "type": "string",
+          "enum": ["Relaxed", "Layered", "Dense"]
+        },
+        "manuallyTagged": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "number"
+        },
+        "serverUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "itemId", "updatedAt", "serverUpdatedAt"]
+    },
+    "ArtworkMatchRecord": {
+      "title": "ArtworkMatchRecord",
+      "description": "Synced IMDb match IDs, posters, backdrops, synopses, and cast metadata per movie or series (excluding bulky episode-still dictionaries).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "itemId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "imdbId": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^tt[0-9]{4,12}$"
+        },
+        "matchedTitle": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "posterUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "backdropUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "overview": {
+          "type": "string",
+          "maxLength": 2500
+        },
+        "cast": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "genres": {
+          "type": "array",
+          "description": "Bounded list (max 20) of genre labels."
+        },
+        "year": {
+          "type": "number"
+        },
+        "manualMatch": {
+          "type": "boolean"
+        },
+        "found": {
+          "type": "boolean"
+        },
+        "fetchedAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        },
+        "serverUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "itemId",
+        "found",
+        "fetchedAt",
+        "updatedAt",
+        "serverUpdatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/config/{configId}": {
+      "schema": "UserPreferences",
+      "description": "Per-user playback settings, enhancements, and connected Drive folders (doc ID: preferences)."
+    },
+    "/users/{userId}/progress/{fileId}": {
+      "schema": "WatchProgressRecord",
+      "description": "Per-file resume position and completion status."
+    },
+    "/users/{userId}/seriesState/{seriesDocId}": {
+      "schema": "SeriesStateRecord",
+      "description": "Per-series rollup of last watched and next up episode."
+    },
+    "/users/{userId}/collections/{collectionId}": {
+      "schema": "CollectionRecord",
+      "description": "User-created custom collections with soft-delete tombstone flag."
+    },
+    "/users/{userId}/itemMeta/{itemDocId}": {
+      "schema": "ItemMetaRecord",
+      "description": "Custom metadata edits and Dimensions tags."
+    },
+    "/users/{userId}/artwork/{itemDocId}": {
+      "schema": "ArtworkMatchRecord",
+      "description": "Synced IMDb matches and poster/backdrop metadata."
+    }
+  }
+}
