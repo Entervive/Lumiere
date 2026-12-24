@@ -9,6 +9,12 @@ import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { WebSocketServer, WebSocket } from 'ws';
 import { registerSyncApiRoutes } from './serverSyncApi.ts';
+import {
+  buildRobotsTxt,
+  buildSitemapXml,
+  injectRouteSeoHtml,
+  resolveRouteSeo,
+} from './serverSeo.ts';
 
 dotenv.config();
 
@@ -2366,6 +2372,37 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  // === SEO crawl endpoints ===
+  app.get('/robots.txt', (_req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(buildRobotsTxt());
+  });
+
+  app.get('/sitemap.xml', (_req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(buildSitemapXml());
+  });
+
+  const isPublicHtmlPath = (req: Request): boolean => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return false;
+    const p = req.path;
+    if (
+      p.startsWith('/api/') ||
+      p.startsWith('/ws/') ||
+      p.startsWith('/@') ||
+      p.startsWith('/src/') ||
+      p.startsWith('/node_modules/') ||
+      p.startsWith('/assets/')
+    ) {
+      return false;
+    }
+    if (path.extname(p)) return false;
+    const accept = String(req.headers.accept || '');
+    return !accept || accept.includes('text/html') || accept.includes('*/*');
+  };
+
   // Mount Vite middleware in dev, dist static in production
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
@@ -2373,17 +2410,49 @@ async function startServer() {
       server: { middlewareMode: true },
       appType: 'spa',
     });
+
+    app.use(async (req: Request, res: Response, next) => {
+      if (!isPublicHtmlPath(req)) {
+        next();
+        return;
+      }
+      try {
+        const templatePath = path.resolve(__dirname, 'index.html');
+        const rawTemplate = fs.readFileSync(templatePath, 'utf8');
+        const hasRoom =
+          typeof req.query.room === 'string' && req.query.room.trim().length > 0;
+        const spec = resolveRouteSeo(req.path, hasRoom);
+        if (spec.robots.startsWith('noindex')) {
+          res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+        }
+        const enriched = injectRouteSeoHtml(rawTemplate, spec);
+        const transformed = await vite.transformIndexHtml(req.originalUrl, enriched);
+        res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8').end(transformed);
+      } catch (err) {
+        next(err);
+      }
+    });
+
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req: Request, res: Response) => {
-      const indexFile = path.join(distDir, 'index.html');
-      if (fs.existsSync(indexFile)) {
-        res.sendFile(indexFile);
-      } else {
+    const indexFile = path.join(distDir, 'index.html');
+    const cachedIndexHtml = fs.existsSync(indexFile) ? fs.readFileSync(indexFile, 'utf8') : null;
+
+    app.use(express.static(distDir, { index: false }));
+    app.get('*', (req: Request, res: Response) => {
+      if (!cachedIndexHtml) {
         res.status(404).send('Build output not found.');
+        return;
       }
+      const hasRoom =
+        typeof req.query.room === 'string' && req.query.room.trim().length > 0;
+      const spec = resolveRouteSeo(req.path, hasRoom);
+      if (spec.robots.startsWith('noindex')) {
+        res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+      }
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.send(injectRouteSeoHtml(cachedIndexHtml, spec));
     });
   }
 

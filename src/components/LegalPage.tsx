@@ -369,18 +369,46 @@ export function LegalPage({
   }, [initialLang, doc]);
 
   useEffect(() => {
-    const title =
-      doc === 'privacy'
-        ? lang === 'pl'
-          ? 'Polityka prywatności — Lumaire'
-          : 'Privacy Policy — Lumaire'
-        : lang === 'pl'
-        ? 'Warunki korzystania z usługi — Lumaire'
-        : 'Terms of Service — Lumaire';
+    const isPrivacy = doc === 'privacy';
+    const title = isPrivacy
+      ? lang === 'pl'
+        ? 'Polityka prywatności — Lumaire'
+        : 'Privacy Policy — Lumaire Personal Cloud Cinema'
+      : lang === 'pl'
+      ? 'Warunki korzystania z usługi — Lumaire'
+      : 'Terms of Service — Lumaire Personal Cloud Cinema';
+    const desc = isPrivacy
+      ? lang === 'pl'
+        ? 'Dowiedz się, jak Lumaire obsługuje dostęp tylko do odczytu do Dysku Google, opcjonalną synchronizację Firebase, metadane filmów oraz usuwanie danych użytkownika.'
+        : 'Learn how Lumaire handles read-only Google Drive access, optional Firebase sync, IMDb and IntroDB metadata lookups, Watch Together sessions, and data deletion.'
+      : lang === 'pl'
+      ? 'Zapoznaj się z warunkami korzystania z aplikacji Lumaire: strumieniowanie z własnego Dysku Google, pokoje Watch Together, odpowiedzialność za treści i licencja MIT.'
+      : 'Read the Terms of Service for Lumaire, covering personal Google Drive streaming, user content responsibility, Watch Together rooms, MIT license, and warranties.';
+    const canonicalPath = isPrivacy
+      ? lang === 'pl'
+        ? '/polityka-prywatnosci'
+        : '/privacy'
+      : lang === 'pl'
+      ? '/warunki-korzystania'
+      : '/terms';
+
     document.title = title;
+    document.documentElement.lang = lang;
+
+    const metaDesc = document.querySelector('meta[name="description"]');
+    const prevDesc = metaDesc?.getAttribute('content') || null;
+    metaDesc?.setAttribute('content', desc);
+
+    const canonicalEl = document.querySelector('link[rel="canonical"]');
+    const prevCanonical = canonicalEl?.getAttribute('href') || null;
+    canonicalEl?.setAttribute('href', `https://lumaire.entervive.pl${canonicalPath}`);
+
     window.scrollTo({ top: 0, behavior: 'auto' });
     return () => {
-      document.title = 'Lumaire — Personal Cloud Cinema';
+      document.title = 'Lumaire — Personal Cloud Cinema for Google Drive';
+      document.documentElement.lang = 'en';
+      if (prevDesc) metaDesc?.setAttribute('content', prevDesc);
+      if (prevCanonical) canonicalEl?.setAttribute('href', prevCanonical);
     };
   }, [doc, lang]);
 

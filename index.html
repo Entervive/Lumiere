@@ -3,53 +3,104 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- SEO:START -->
     <title>Lumaire — Personal Cloud Cinema for Google Drive</title>
     <meta
       name="description"
-      content="Turn your Google Drive video folders into an ad-free personal cinema with automatic grouping, cached posters, MKV playback, and Watch Together rooms."
+      content="Stream your Google Drive movies and series in an ad-free personal cinema with automatic grouping, cached posters, MKV playback, subtitles, and Watch Together."
     />
-    <meta name="theme-color" content="#050505" />
+    <meta name="robots" content="index, follow" />
     <link rel="canonical" href="https://lumaire.entervive.pl/" />
+    <link rel="alternate" hreflang="en" href="https://lumaire.entervive.pl/" />
+    <link rel="alternate" hreflang="pl" href="https://lumaire.entervive.pl/" />
+    <link rel="alternate" hreflang="x-default" href="https://lumaire.entervive.pl/" />
 
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Lumaire" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:locale:alternate" content="pl_PL" />
     <meta property="og:url" content="https://lumaire.entervive.pl/" />
     <meta property="og:title" content="Lumaire — Personal Cloud Cinema for Google Drive" />
     <meta
       property="og:description"
-      content="Turn your Google Drive video folders into an ad-free personal cinema with automatic grouping, cached posters, MKV playback, and Watch Together rooms."
+      content="Stream your Google Drive movies and series in an ad-free personal cinema with automatic grouping, cached posters, MKV playback, subtitles, and Watch Together."
     />
     <meta property="og:image" content="https://lumaire.entervive.pl/og-preview.jpg" />
+    <meta property="og:image:type" content="image/jpeg" />
+    <meta property="og:image:width" content="1376" />
+    <meta property="og:image:height" content="768" />
+    <meta
+      property="og:image:alt"
+      content="Lumaire — OLED-dark personal cloud cinema for streaming Google Drive videos"
+    />
 
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="Lumaire — Personal Cloud Cinema for Google Drive" />
     <meta
       name="twitter:description"
-      content="Turn your Google Drive video folders into an ad-free personal cinema with automatic grouping, cached posters, MKV playback, and Watch Together rooms."
+      content="Stream your Google Drive movies and series in an ad-free personal cinema with automatic grouping, cached posters, MKV playback, subtitles, and Watch Together."
     />
     <meta name="twitter:image" content="https://lumaire.entervive.pl/og-preview.jpg" />
-
-    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23050505'/%3E%3Crect x='2' y='2' width='60' height='60' rx='12' fill='none' stroke='%23f2a93b' stroke-opacity='0.35' stroke-width='2'/%3E%3Cpath d='M25 19l22 13-22 13V19z' fill='%23f2a93b'/%3E%3C/svg%3E" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=JetBrains+Mono:wght@400;500&family=Outfit:wght@500;600;700&display=swap" rel="stylesheet" />
+    <meta
+      name="twitter:image:alt"
+      content="Lumaire — OLED-dark personal cloud cinema for streaming Google Drive videos"
+    />
 
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
-        "@type": "WebApplication",
-        "name": "Lumaire",
-        "url": "https://lumaire.entervive.pl/",
-        "applicationCategory": "MultimediaApplication",
-        "operatingSystem": "All",
-        "description": "Turn your Google Drive video folders into an ad-free personal cinema with automatic grouping, cached posters, MKV playback, and Watch Together rooms.",
-        "offers": {
-          "@type": "Offer",
-          "price": "0",
-          "priceCurrency": "USD"
-        }
+        "@graph": [
+          {
+            "@type": "WebSite",
+            "name": "Lumaire",
+            "url": "https://lumaire.entervive.pl/",
+            "inLanguage": ["en", "pl"],
+            "description": "Personal cloud cinema for streaming movies and TV series directly from Google Drive."
+          },
+          {
+            "@type": "WebApplication",
+            "name": "Lumaire",
+            "url": "https://lumaire.entervive.pl/",
+            "applicationCategory": "MultimediaApplication",
+            "operatingSystem": "All",
+            "browserRequirements": "Requires a modern browser with HTML5 video support.",
+            "inLanguage": ["en", "pl"],
+            "description": "Stream your Google Drive movies and series in an ad-free personal cinema with automatic grouping, cached posters, MKV playback, subtitles, and Watch Together.",
+            "screenshot": "https://lumaire.entervive.pl/og-preview.jpg",
+            "license": "https://opensource.org/licenses/MIT",
+            "featureList": [
+              "Read-only Google Drive video folder streaming",
+              "Automatic movie and TV series season grouping",
+              "Cached IMDb and TVMaze posters and episode stills",
+              "Live MKV remuxing and compatibility transcoding",
+              "SRT and WebVTT subtitles with timing offset and styling",
+              "Smart intro, recap, and credits skip prompts",
+              "Synchronized Watch Together rooms with chat and reactions",
+              "Chromecast and AirPlay remote casting",
+              "Optional cross-device watch progress sync"
+            ],
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "USD"
+            }
+          }
+        ]
       }
     </script>
+    <!-- SEO:END -->
+
+    <meta name="theme-color" content="#050505" />
+    <link rel="icon" href="/favicon.ico" sizes="48x48 32x32 16x16" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/favicon-192x192.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=JetBrains+Mono:wght@400;500&family=Outfit:wght@500;600;700&display=swap" rel="stylesheet" />
+
     <script
       src="https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1"
       async
@@ -57,6 +108,22 @@
   </head>
   <body>
     <div id="root"></div>
+    <!-- NOSCRIPT:START -->
+    <noscript>
+      <main style="max-width:760px;margin:0 auto;padding:48px 24px;font-family:system-ui,-apple-system,sans-serif;color:#f5f5f7;background:#050505;line-height:1.6;">
+        <h1>Lumaire — Personal Cloud Cinema for Google Drive</h1>
+        <p>Turn your Google Drive video folders into a private, ad-free cloud cinema with automatic movie and series grouping, cached posters and episode stills, MKV compatibility playback, subtitle controls, smart skip prompts, Chromecast/AirPlay casting, and Watch Together rooms.</p>
+        <p>Lumaire requires JavaScript to run the interactive library and video player.</p>
+        <nav aria-label="Public links">
+          <a href="/" style="color:#f2a93b;margin-right:16px;">Home</a>
+          <a href="/privacy" style="color:#f2a93b;margin-right:16px;">Privacy Policy</a>
+          <a href="/terms" style="color:#f2a93b;margin-right:16px;">Terms of Service</a>
+          <a href="/polityka-prywatnosci" style="color:#f2a93b;margin-right:16px;">Polityka prywatności</a>
+          <a href="/warunki-korzystania" style="color:#f2a93b;">Warunki korzystania</a>
+        </nav>
+      </main>
+    </noscript>
+    <!-- NOSCRIPT:END -->
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
