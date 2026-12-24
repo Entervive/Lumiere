@@ -723,6 +723,21 @@ export function FoldersView({
               </p>
             )}
 
+            <div className="pt-3 border-t border-white/8 flex items-center justify-between gap-3">
+              <div>
+                <p className="text-sm text-[#f5f5f7]">Pair Google TV</p>
+                <p className="text-xs text-[#9ca3af]">
+                  Approve a 6-character sign-in code shown on Lumaire for TV.
+                </p>
+              </div>
+              <a
+                href="/tv"
+                className="inline-flex items-center px-3 py-1.5 rounded-lg bg-white/8 hover:bg-white/14 text-xs font-medium text-[#f5f5f7] transition-colors whitespace-nowrap shrink-0"
+              >
+                Link a TV
+              </a>
+            </div>
+
             <div className="pt-3 border-t border-white/8">
               <button
                 type="button"
