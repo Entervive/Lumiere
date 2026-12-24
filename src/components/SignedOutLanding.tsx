@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ArrowRight, Lock, MonitorPlay, Users } from 'lucide-react';
+import { ArrowRight, Download, Lock, MonitorPlay, Smartphone, Tv, Users } from 'lucide-react';
 import heroBackdrop from '../assets/images/cinema_connect_hero_1797840438164.jpg';
 import archiveShelfImg from '../assets/images/landing_archive_shelf_1797844833034.jpg';
 import watchTogetherImg from '../assets/images/landing_watch_together_1797844830909.jpg';
@@ -86,6 +86,13 @@ const SPECS = [
   { label: 'License', value: 'MIT Open Source' },
 ];
 
+const ANDROID_APK_URL =
+  'https://github.com/Entervive/Lumiere/releases/download/android-latest/lumaire-android.apk';
+const TV_APK_URL =
+  'https://github.com/Entervive/Lumiere/releases/download/android-latest/lumaire-tv.apk';
+const RELEASES_URL =
+  'https://github.com/Entervive/Lumiere/releases/tag/android-latest';
+
 export function SignedOutLanding({
   onSignIn,
   onOpenSource,
@@ -146,6 +153,12 @@ export function SignedOutLanding({
               className="hover:text-[#f5f5f7] hover:underline underline-offset-4 decoration-white/30 transition-colors whitespace-nowrap shrink-0"
             >
               Privacy
+            </a>
+            <a
+              href="#apps"
+              className="hover:text-[#f5f5f7] hover:underline underline-offset-4 decoration-white/30 transition-colors whitespace-nowrap shrink-0"
+            >
+              Apps
             </a>
           </nav>
 
@@ -217,7 +230,13 @@ export function SignedOutLanding({
                 <span aria-hidden="true">·</span>
                 <span>Optional cross-device sync</span>
                 <span aria-hidden="true">·</span>
-                <span>No ads or tracking</span>
+                <a
+                  href="#apps"
+                  className="text-[#f2a93b] hover:text-[#f5b95b] transition-colors inline-flex items-center gap-1"
+                >
+                  <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                  Android &amp; Google TV APKs
+                </a>
               </div>
 
               {notice && (
@@ -454,6 +473,95 @@ export function SignedOutLanding({
           </div>
         </section>
 
+        {/* Native Android & Google TV downloads */}
+        <section id="apps" className="scroll-mt-20 border-t border-white/8 bg-[#08080a]">
+          <div className="max-w-[1440px] mx-auto px-6 sm:px-10 lg:px-16 py-16 lg:py-20">
+            <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 mb-10">
+              <div className="max-w-2xl">
+                <p className="text-xs font-medium text-[#f2a93b] mb-2.5">
+                  Native apps · Built via GitHub Actions
+                </p>
+                <h2
+                  className="font-display font-semibold tracking-tight text-[#f5f5f7] leading-tight"
+                  style={{ fontSize: 'clamp(1.6rem, 2.8vw, 2.3rem)' }}
+                >
+                  Take Lumaire to your phone and Google TV.
+                </h2>
+                <p className="text-sm sm:text-base text-[#9ca3af] leading-relaxed mt-3">
+                  Download the latest APK straight from GitHub Releases — no app store wait.
+                  Enable <span className="text-[#f5f5f7]">Install unknown apps</span> when
+                  sideloading.
+                </p>
+              </div>
+              <a
+                href={RELEASES_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-xs text-[#b4b7bf] hover:text-[#f5f5f7] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                View release on GitHub
+                <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+              </a>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              <div className="rounded-2xl bg-[#111114] border border-white/10 p-6 sm:p-7 flex flex-col justify-between gap-6">
+                <div className="space-y-2.5">
+                  <div className="inline-flex items-center gap-2 text-xs text-[#f2a93b] font-medium">
+                    <Smartphone className="w-4 h-4" aria-hidden="true" />
+                    Android Phone &amp; Tablet
+                  </div>
+                  <h3 className="font-display text-xl font-semibold text-[#f5f5f7]">
+                    Lumaire for Android
+                  </h3>
+                  <p className="text-sm text-[#9ca3af] leading-relaxed">
+                    Browse your Drive library, stream with subtitles and compatibility mode, cast
+                    to Chromecast, and approve Google TV sign-in codes right from your phone.
+                  </p>
+                </div>
+                <div>
+                  <a
+                    href={ANDROID_APK_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center justify-center gap-2 px-5 h-11 rounded-lg bg-[#f2a93b] hover:bg-[#f5b95b] text-[#050505] text-sm font-semibold transition-colors whitespace-nowrap"
+                  >
+                    <Download className="w-4 h-4" aria-hidden="true" />
+                    Download Android APK
+                  </a>
+                </div>
+              </div>
+
+              <div className="rounded-2xl bg-[#111114] border border-white/10 p-6 sm:p-7 flex flex-col justify-between gap-6">
+                <div className="space-y-2.5">
+                  <div className="inline-flex items-center gap-2 text-xs text-[#f2a93b] font-medium">
+                    <Tv className="w-4 h-4" aria-hidden="true" />
+                    Google TV &amp; Android TV
+                  </div>
+                  <h3 className="font-display text-xl font-semibold text-[#f5f5f7]">
+                    Lumaire for TV
+                  </h3>
+                  <p className="text-sm text-[#9ca3af] leading-relaxed">
+                    10-foot OLED cinema interface built for your remote with QR code sign-in from
+                    your phone, D-pad playback controls, and zero casting clutter.
+                  </p>
+                </div>
+                <div>
+                  <a
+                    href={TV_APK_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center justify-center gap-2 px-5 h-11 rounded-lg bg-white/10 hover:bg-white/16 border border-white/12 text-[#f5f5f7] text-sm font-semibold transition-colors whitespace-nowrap"
+                  >
+                    <Download className="w-4 h-4" aria-hidden="true" />
+                    Download Google TV APK
+                  </a>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
         {/* Supported formats quiet reference strip */}
         <section className="border-t border-white/8 bg-[#08080a]">
           <div className="max-w-[1440px] mx-auto px-6 sm:px-10 lg:px-16 py-12">
@@ -532,6 +640,9 @@ export function SignedOutLanding({
             </a>
             <a href="#privacy" className="hover:text-[#f5f5f7] transition-colors whitespace-nowrap">
               Security
+            </a>
+            <a href="#apps" className="hover:text-[#f5f5f7] transition-colors whitespace-nowrap">
+              Download Apps
             </a>
             <a href="/privacy" className="hover:text-[#f5f5f7] transition-colors whitespace-nowrap">
               Privacy Policy

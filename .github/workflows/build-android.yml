@@ -1,0 +1,90 @@
+name: Build Android & Google TV APKs
+
+on:
+  push:
+    branches: [main, feat/android-tv-apps]
+    paths:
+      - 'android/**'
+      - 'firebase-applet-config.json'
+      - '.github/workflows/build-android.yml'
+    tags:
+      - 'v*'
+      - 'android-v*'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'android/**'
+      - 'firebase-applet-config.json'
+      - '.github/workflows/build-android.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-apks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make gradlew executable
+        run: chmod +x android/gradlew
+
+      - name: Run unit tests and build debug APKs
+        working-directory: android
+        run: ./gradlew :core:model:test :app-mobile:assembleDebug :app-tv:assembleDebug --no-daemon
+
+      - name: Stage release APKs
+        run: |
+          mkdir -p dist-apk
+          cp android/app-mobile/build/outputs/apk/debug/app-mobile-debug.apk dist-apk/lumaire-android.apk
+          cp android/app-tv/build/outputs/apk/debug/app-tv-debug.apk dist-apk/lumaire-tv.apk
+          ls -lh dist-apk/
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumaire-android-and-tv-apks
+          path: dist-apk/*.apk
+          retention-days: 30
+
+      - name: Publish rolling android-latest GitHub Release
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android-latest
+          name: Lumaire Android & Google TV (Latest Build)
+          make_latest: 'false'
+          body: |
+            Automated APK builds from commit `${{ github.sha }}` on `${{ github.ref_name }}`.
+
+            - **`lumaire-android.apk`** — Native Android phone & tablet app (includes Google Cast and TV pairing approval)
+            - **`lumaire-tv.apk`** — Native Google TV / Android TV app (10-foot D-pad UI, Sign in from Phone, no casting)
+
+            > On Android/Google TV, allow installing unknown apps from your browser or file manager when sideloading debug APKs.
+          files: |
+            dist-apk/lumaire-android.apk
+            dist-apk/lumaire-tv.apk
+
+      - name: Publish versioned GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist-apk/lumaire-android.apk
+            dist-apk/lumaire-tv.apk

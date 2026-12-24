@@ -2,6 +2,16 @@
 
 Multi-module Kotlin + Jetpack Compose project for **Lumaire** phones/tablets (`:app-mobile`) and **Google TV / Android TV** (`:app-tv`).
 
+## Download Prebuilt APKs
+
+Every push affecting `android/` triggers [`.github/workflows/build-android.yml`](../.github/workflows/build-android.yml) and publishes fresh APKs to the `android-latest` GitHub Release:
+
+- **[Download `lumaire-android.apk`](https://github.com/Entervive/Lumiere/releases/download/android-latest/lumaire-android.apk)** — Android phone & tablet app (with Google Cast and TV pairing)
+- **[Download `lumaire-tv.apk`](https://github.com/Entervive/Lumiere/releases/download/android-latest/lumaire-tv.apk)** — Google TV / Android TV app (D-pad UI, Sign in from Phone, zero casting)
+- **[Browse the `android-latest` release](https://github.com/Entervive/Lumiere/releases/tag/android-latest)**
+
+> Allow **Install unknown apps** for your browser/file manager on Android or Google TV when installing sideloaded APKs.
+
 ## Modules
 
 | Module | Purpose |

@@ -22,6 +22,18 @@ A sleek, OLED-dark personal cloud cinema that turns your **Google Drive** folder
 
 ---
 
+## Android & Google TV Apps
+
+Lumaire also has native Kotlin + Jetpack Compose apps built automatically via GitHub Actions:
+
+- **[Download Lumaire for Android (`lumaire-android.apk`)](https://github.com/Entervive/Lumiere/releases/download/android-latest/lumaire-android.apk)** — Phone & tablet app with Google Cast and **Link a TV** approval.
+- **[Download Lumaire for Google TV (`lumaire-tv.apk`)](https://github.com/Entervive/Lumiere/releases/download/android-latest/lumaire-tv.apk)** — 10-foot D-pad TV app with **Sign in from Phone** (QR code + 6-character code) and no casting controls.
+- [View all APK releases](https://github.com/Entervive/Lumiere/releases/tag/android-latest) · [Source & setup (`android/README.md`)](./android/README.md)
+
+> Because these are sideloaded debug APKs built directly by GitHub Actions, enable **Install unknown apps** for your browser or file manager on Android/Google TV when installing.
+
+---
+
 ## Prerequisites
 
 - **Node.js 20+** (or **Bun**)
