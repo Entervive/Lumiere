@@ -2,6 +2,7 @@ package pl.entervive.lumaire.tv.ui
 
 import android.app.Application
 import android.os.Build
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job
@@ -117,9 +118,15 @@ class TvViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun pollLoop(session: TvPairSession) {
+        // Compute local monotonic deadline so device/server clock skew never breaks the 5-minute timer
+        val initialRemainingMs = (session.expiresAt - System.currentTimeMillis()).coerceIn(30_000L, 300_000L)
+        val deadlineElapsedMs = SystemClock.elapsedRealtime() + initialRemainingMs
         while (true) {
-            val remaining = ((session.expiresAt - System.currentTimeMillis()) / 1000L).toInt().coerceAtLeast(0)
-            _pairingState.value = _pairingState.value.copy(secondsRemaining = remaining)
+            val remaining = ((deadlineElapsedMs - SystemClock.elapsedRealtime()) / 1000L).toInt().coerceAtLeast(0)
+            _pairingState.value = _pairingState.value.copy(
+                secondsRemaining = remaining,
+                statusText = "Waiting for your phone",
+            )
             if (remaining <= 0) {
                 _pairingState.value = _pairingState.value.copy(
                     session = null,

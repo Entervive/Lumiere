@@ -6,7 +6,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,6 +28,8 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
@@ -61,6 +62,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -107,8 +109,7 @@ fun TvActionButton(
         border = BorderStroke(if (focused) 2.5.dp else 1.dp, borderColor),
         modifier = modifier
             .scale(scale)
-            .onFocusChanged { focused = it.isFocused }
-            .focusable()
+            .onFocusChanged { focused = it.isFocused || it.hasFocus }
             .clickable(onClick = onClick),
     ) {
         Row(
@@ -152,17 +153,17 @@ fun TvPairingScreen(
                     listOf(LumaireColors.CinemaBlack, Color(0xFF0E0B07), LumaireColors.CinemaBlack),
                 ),
             )
-            .padding(horizontal = 64.dp, vertical = 48.dp),
+            .padding(horizontal = 56.dp, vertical = 28.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxSize(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(56.dp),
+            horizontalArrangement = Arrangement.spacedBy(48.dp),
         ) {
             // Left: Branding + 3 clear pairing steps
             Column(
                 modifier = Modifier.weight(1.15f),
-                verticalArrangement = Arrangement.spacedBy(20.dp),
+                verticalArrangement = Arrangement.spacedBy(if (showServerEditor) 12.dp else 18.dp),
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -238,13 +239,18 @@ fun TvPairingScreen(
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.fillMaxWidth(0.92f),
+                        modifier = Modifier.fillMaxWidth(0.96f),
                     ) {
                         OutlinedTextField(
                             value = serverDraft,
                             onValueChange = { serverDraft = it },
                             label = { Text("Lumaire Server") },
                             singleLine = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(onDone = {
+                                onUpdateServerUrl(serverDraft)
+                                showServerEditor = false
+                            }),
                             colors = tvFieldColors(),
                             modifier = Modifier.weight(1f),
                         )
@@ -409,8 +415,7 @@ fun TvTopNavBar(
                 color = bg,
                 shape = RoundedCornerShape(8.dp),
                 modifier = Modifier
-                    .onFocusChanged { focused = it.isFocused }
-                    .focusable()
+                    .onFocusChanged { focused = it.isFocused || it.hasFocus }
                     .clickable { onSelectTab(tab) },
             ) {
                 Text(
@@ -613,8 +618,7 @@ private fun TvUpNextCard(
         modifier = Modifier
             .width(270.dp)
             .scale(scale)
-            .onFocusChanged { focused = it.isFocused }
-            .focusable()
+            .onFocusChanged { focused = it.isFocused || it.hasFocus }
             .clickable(onClick = onClick),
     ) {
         Box(
@@ -695,8 +699,7 @@ fun TvPosterCard(
     Column(
         modifier = modifier
             .scale(scale)
-            .onFocusChanged { focused = it.isFocused }
-            .focusable()
+            .onFocusChanged { focused = it.isFocused || it.hasFocus }
             .clickable(onClick = onClick),
     ) {
         Box(
@@ -923,8 +926,7 @@ fun TvDetailScreen(
                             modifier = Modifier
                                 .width(240.dp)
                                 .scale(scale)
-                                .onFocusChanged { focused = it.isFocused }
-                                .focusable()
+                                .onFocusChanged { focused = it.isFocused || it.hasFocus }
                                 .clickable { onPlayEpisode(item, ep) },
                         ) {
                             Box(

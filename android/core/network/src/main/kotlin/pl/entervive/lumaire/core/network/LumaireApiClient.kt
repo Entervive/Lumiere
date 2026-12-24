@@ -441,7 +441,14 @@ class LumaireApiClient(
                 .build()
             httpClient.newCall(req).execute().use { res ->
                 val raw = res.body?.string().orEmpty()
-                if (!res.isSuccessful) throw IllegalStateException(parseError(raw, "Could not start TV pairing."))
+                if (!res.isSuccessful) {
+                    val hint = if (res.code == 404 || res.code == 405) {
+                        "TV pairing endpoint not available (${res.code}) on ${baseUrl()}."
+                    } else {
+                        "Could not start TV pairing (${res.code})."
+                    }
+                    throw IllegalStateException(parseError(raw, hint))
+                }
                 json.decodeFromString<TvPairSession>(raw)
             }
         }

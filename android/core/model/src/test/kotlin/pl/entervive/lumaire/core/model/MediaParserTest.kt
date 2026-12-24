@@ -10,7 +10,7 @@ class MediaParserTest {
     fun parsesMovieWithYearAndReleaseNoise() {
         val file = MediaFile(
             id = "m1",
-            name = "Blade.Runner.2049.2017.2160p.UHD.BluRay.x265.HDR.Atmos.mkv",
+            name = "[GROUP] Blade.Runner.2049.2017.2160p.UHD.BluRay.x265.{HDR}.Atmos.mkv",
             mimeType = "video/x-matroska",
             durationMs = 9800_000L,
             folderPath = "Movies",

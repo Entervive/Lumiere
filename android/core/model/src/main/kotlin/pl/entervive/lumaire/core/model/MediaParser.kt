@@ -40,8 +40,8 @@ object MediaParser {
     private val HAS_EXPLICIT_SE_RE = Regex("""S\d{1,2}[\s._-]*E\d{1,3}|\b\d{1,2}x\d{2,3}\b""", RegexOption.IGNORE_CASE)
     private val YEAR_RE = Regex("""(?:^|[\s._(\[-])((?:19\d{2}|20[0-3]\d))(?:$|[\s._)\]-])""")
 
-    private val BRACKET_SQUARE_RE = Regex("""\[[^\]]*]""")
-    private val BRACKET_CURLY_RE = Regex("""\{[^}]*}""")
+    private val BRACKET_SQUARE_RE = Regex("""\[[^\]]*\]""")
+    private val BRACKET_CURLY_RE = Regex("""\{[^\}]*\}""")
     private val PAREN_NON_YEAR_RE = Regex("""\((?!(?:19|20)\d{2}\))[^)]*\)""")
     private val UNBALANCED_BRACKETS_RE = Regex("""[\[\](){}]+""")
 
