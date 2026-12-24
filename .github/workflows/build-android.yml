@@ -44,16 +44,50 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x android/gradlew
 
-      - name: Run unit tests and build debug APKs
-        working-directory: android
-        run: ./gradlew :core:model:test :app-mobile:assembleDebug :app-tv:assembleDebug --no-daemon
+      - name: Decode persistent release keystore
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/lumaire-release.jks"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/lumaire-release.jks" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "has_signing=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Release signing secrets not configured — falling back to ephemeral debug keystore. Google Sign-In on the phone APK requires a persistent SHA-1."
+            echo "has_signing=false" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Stage release APKs
+      - name: Run unit tests and build release APKs
+        working-directory: android
+        run: |
+          if [ "${{ steps.signing.outputs.has_signing }}" = "true" ]; then
+            ./gradlew :core:model:test :app-mobile:assembleRelease :app-tv:assembleRelease --no-daemon
+          else
+            ./gradlew :core:model:test :app-mobile:assembleDebug :app-tv:assembleDebug --no-daemon
+          fi
+
+      - name: Stage APKs
         run: |
           mkdir -p dist-apk
-          cp android/app-mobile/build/outputs/apk/debug/app-mobile-debug.apk dist-apk/lumaire-android.apk
-          cp android/app-tv/build/outputs/apk/debug/app-tv-debug.apk dist-apk/lumaire-tv.apk
+          if [ "${{ steps.signing.outputs.has_signing }}" = "true" ]; then
+            cp android/app-mobile/build/outputs/apk/release/app-mobile-release.apk dist-apk/lumaire-android.apk
+            cp android/app-tv/build/outputs/apk/release/app-tv-release.apk dist-apk/lumaire-tv.apk
+          else
+            cp android/app-mobile/build/outputs/apk/debug/app-mobile-debug.apk dist-apk/lumaire-android.apk
+            cp android/app-tv/build/outputs/apk/debug/app-tv-debug.apk dist-apk/lumaire-tv.apk
+          fi
           ls -lh dist-apk/
+
+      - name: Clean up keystore file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/lumaire-release.jks"
 
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
@@ -75,7 +109,7 @@ jobs:
             - **`lumaire-android.apk`** — Native Android phone & tablet app (includes Google Cast and TV pairing approval)
             - **`lumaire-tv.apk`** — Native Google TV / Android TV app (10-foot D-pad UI, Sign in from Phone, no casting)
 
-            > On Android/Google TV, allow installing unknown apps from your browser or file manager when sideloading debug APKs.
+            > On Android/Google TV, allow installing unknown apps from your browser or file manager when sideloading.
           files: |
             dist-apk/lumaire-android.apk
             dist-apk/lumaire-tv.apk

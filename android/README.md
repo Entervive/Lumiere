@@ -56,4 +56,30 @@ Override the default backend URL (`https://lumaire.entervive.pl`) via Gradle pro
 
 1. In Google Cloud Console for project `gen-lang-client-0187807762`, create an **Android OAuth 2.0 Client ID** with package name `pl.entervive.lumaire` and your debug/release keystore SHA-1.
 2. Confirm the **Google Drive API** is enabled and `https://www.googleapis.com/auth/drive.readonly` is listed on the OAuth consent screen.
-3. On **Google TV**, no Android OAuth client is required when signing in from your phone via the web `/tv` page or an already signed-in Lumaire phone app.
+3. On **Google TV**, no separate Android OAuth client is required because sign-in happens from your phone via `/tv` or the signed-in Lumaire phone app.
+
+## Persistent Release Signing (GitHub Actions)
+
+To keep a **stable SHA-1** across all GitHub Release builds (required for Google Sign-In on `lumaire-android.apk` and clean in-place APK upgrades):
+
+1. Generate a keystore once on your machine (keep it **out of git**):
+
+   ```bash
+   keytool -genkeypair -v -keystore ~/lumaire-release.jks \
+     -alias lumaire -keyalg RSA -keysize 2048 -validity 10000
+   ```
+
+2. Print its SHA-1 and register it in **Google Cloud Console → Credentials → Android OAuth client** (`pl.entervive.lumaire`):
+
+   ```bash
+   keytool -list -v -keystore ~/lumaire-release.jks -alias lumaire | grep SHA1:
+   ```
+
+3. Base64-encode the keystore and add these **4 repository secrets** in **GitHub → Settings → Secrets and variables → Actions**:
+
+   - `ANDROID_KEYSTORE_BASE64`: output of `base64 -i ~/lumaire-release.jks | tr -d '\n'`
+   - `ANDROID_KEYSTORE_PASSWORD`: your keystore password
+   - `ANDROID_KEY_ALIAS`: `lumaire`
+   - `ANDROID_KEY_PASSWORD`: your key password
+
+Once configured, `.github/workflows/build-android.yml` automatically builds and publishes signed release APKs (`app-mobile-release.apk` and `app-tv-release.apk`) to `android-latest`.
