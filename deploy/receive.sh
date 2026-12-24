@@ -16,6 +16,7 @@ stage=$(mktemp -d "$base/ci.XXXXXXXX")
 tar -xf - -C "$stage"
 test -f "$stage/app.js"
 test -f "$stage/server-prod.mjs"
+test -f "$stage/firebase-applet-config.json"
 test -f "$stage/dist/index.html"
 cd "$stage"
 npm ci --omit=dev --ignore-scripts --no-audit --no-fund

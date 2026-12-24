@@ -22,7 +22,7 @@ npm run build:deploy
 payload="$work/payload"
 mkdir -p "$payload/public"
 cp -R dist "$payload/dist"
-cp server-prod.mjs deploy/app.js deploy/package.json deploy/package-lock.json "$payload/"
+cp server-prod.mjs firebase-applet-config.json deploy/app.js deploy/package.json deploy/package-lock.json "$payload/"
 
 stage=$(ssh "${ssh_args[@]}" "$host" 'mkdir -p "$HOME/.lumaire-deploy"; mktemp -d "$HOME/.lumaire-deploy/release.XXXXXXXX"')
 if [[ ! "$stage" =~ ^/[^[:space:]]+/\.lumaire-deploy/release\.[A-Za-z0-9]+$ ]]; then
