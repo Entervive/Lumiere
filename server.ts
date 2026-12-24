@@ -9,6 +9,7 @@ import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { WebSocketServer, WebSocket } from 'ws';
 import { registerSyncApiRoutes } from './serverSyncApi.ts';
+import { registerTvAuthRoutes } from './serverTvAuth.ts';
 import {
   buildRobotsTxt,
   buildSitemapXml,
@@ -2366,6 +2367,27 @@ async function startServer() {
 
   // Cross-platform cloud sync REST API (/api/sync/v1/*)
   registerSyncApiRoutes(app, __dirname);
+
+  // Ephemeral in-memory TV phone-to-TV sign-in pairing API (/api/tv-auth/*)
+  registerTvAuthRoutes(app, {
+    baseDir: __dirname,
+    createMediaSession: (accessToken: string, userEmail?: string) => {
+      if (sessions.size >= MAX_SESSIONS) {
+        const oldestKey = sessions.keys().next().value;
+        if (oldestKey) sessions.delete(oldestKey);
+      }
+      const sessionId = crypto.randomUUID();
+      const now = Date.now();
+      sessions.set(sessionId, {
+        accessToken,
+        userEmail,
+        createdAt: now,
+        expiresAt: now + SESSION_TTL_MS,
+        thumbCache: new Map(),
+      });
+      return { sessionId, expiresAt: now + SESSION_TTL_MS };
+    },
+  });
 
   // Health check
   app.get('/api/health', (_req: Request, res: Response) => {

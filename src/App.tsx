@@ -69,6 +69,7 @@ import { DetailModal } from './components/DetailModal';
 import { CinemaPlayer } from './components/CinemaPlayer';
 import { OpenSourceModal } from './components/OpenSourceModal';
 import { GuestJoinView } from './components/GuestJoinView';
+import { TvPairView } from './components/TvPairView';
 import { QuickSearchModal } from './components/QuickSearchModal';
 import { LegalDoc, LegalLang, LegalPage } from './components/LegalPage';
 import { Toast, ToastMessage } from './components/Toast';
@@ -117,6 +118,19 @@ function getLegalRouteFromPath(): { doc: LegalDoc; lang: LegalLang } | null {
   }
 }
 
+function getTvPairRouteFromLocation(): { active: boolean; code: string | null } {
+  try {
+    const clean = window.location.pathname.replace(/\/+$/, '').toLowerCase();
+    if (clean !== '/tv') return { active: false, code: null };
+    const params = new URLSearchParams(window.location.search);
+    const raw = params.get('code');
+    const cleaned = raw ? raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6) : '';
+    return { active: true, code: cleaned || null };
+  } catch {
+    return { active: false, code: null };
+  }
+}
+
 export default function App() {
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
   const [needsAuth, setNeedsAuth] = useState(true);
@@ -159,9 +173,15 @@ export default function App() {
   const [legalRoute, setLegalRoute] = useState<{ doc: LegalDoc; lang: LegalLang } | null>(() =>
     getLegalRouteFromPath()
   );
+  const [tvPairRoute, setTvPairRoute] = useState<{ active: boolean; code: string | null }>(() =>
+    getTvPairRouteFromLocation()
+  );
 
   useEffect(() => {
-    const onPopState = () => setLegalRoute(getLegalRouteFromPath());
+    const onPopState = () => {
+      setLegalRoute(getLegalRouteFromPath());
+      setTvPairRoute(getTvPairRouteFromLocation());
+    };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
@@ -1580,6 +1600,21 @@ export default function App() {
         initialLang={legalRoute.lang}
         onNavigateDoc={navigateToLegal}
         onBack={exitLegalRoute}
+      />
+    );
+  }
+
+  // Phone-to-TV pairing approval page (/tv?code=XXXXXX)
+  if (tvPairRoute.active) {
+    return (
+      <TvPairView
+        initialCode={tvPairRoute.code}
+        signedInEmail={user?.email}
+        signedInName={user?.displayName}
+        onBack={() => {
+          window.history.pushState({}, '', '/');
+          setTvPairRoute({ active: false, code: null });
+        }}
       />
     );
   }

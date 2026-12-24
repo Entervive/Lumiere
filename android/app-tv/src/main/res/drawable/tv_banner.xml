@@ -1,0 +1,68 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <!-- OLED Cinema Stage -->
+    <path android:pathData="M0,0h320v180h-320z" android:fillColor="#07070A" />
+    <!-- Subtle warm radial glow behind the Lumaire Prism mark -->
+    <path android:pathData="M0,0h320v180h-320z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="160"
+                android:centerY="90"
+                android:gradientRadius="128"
+                android:type="radial">
+                <item android:offset="0" android:color="#44F2A93B" />
+                <item android:offset="1" android:color="#00F2A93B" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Whisper-thin amber cinema frame -->
+    <path
+        android:pathData="M14,14h292v152h-292z"
+        android:strokeWidth="1.5"
+        android:strokeColor="#40F2A93B" />
+    <!-- Centered Lumaire L + Play Prism mark -->
+    <group
+        android:translateX="84"
+        android:translateY="14"
+        android:scaleX="0.295"
+        android:scaleY="0.295">
+        <path android:pathData="M142,144 Q142,118 166,131 L196,147 Q204,152 204,166 L204,300 Q204,314 218,322 L308,372 Q324,380 306,380 L168,380 Q142,380 142,354 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:startX="142"
+                    android:startY="130"
+                    android:endX="280"
+                    android:endY="380"
+                    android:type="linear">
+                    <item android:offset="0" android:color="#BA6212" />
+                    <item android:offset="1" android:color="#F2A93B" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <path
+            android:pathData="M190,162 Q190,134 216,149 L374,242 Q398,256 374,270 L216,363 Q190,378 190,350 Z"
+            android:strokeColor="#07070A"
+            android:strokeLineJoin="round"
+            android:strokeWidth="16" />
+        <path android:pathData="M190,162 Q190,134 216,149 L374,242 Q398,256 374,270 L216,363 Q190,378 190,350 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:startX="190"
+                    android:startY="145"
+                    android:endX="392"
+                    android:endY="345"
+                    android:type="linear">
+                    <item android:offset="0" android:color="#FFE096" />
+                    <item android:offset="1" android:color="#F29B2A" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <path
+            android:fillColor="#4DFFF8E2"
+            android:pathData="M204,166 Q204,150 218,158 L368,248 Q380,256 364,256 L204,256 Z" />
+    </group>
+</vector>

@@ -32,7 +32,7 @@ interface AuthedRequest extends Request {
 
 let cachedCerts: { certs: Record<string, string>; expiresAt: number } | null = null;
 
-function loadFirebaseConfig(baseDir: string): FirebaseConfigInfo {
+export function loadFirebaseConfig(baseDir: string): FirebaseConfigInfo {
   const envProject = (process.env.FIREBASE_PROJECT_ID || '').trim();
   const envDb = (process.env.FIREBASE_DATABASE_ID || '').trim();
   if (envProject && envDb) {
@@ -83,7 +83,7 @@ async function getGooglePublicCerts(forceRefresh = false): Promise<Record<string
   return certs;
 }
 
-async function verifyFirebaseIdToken(
+export async function verifyFirebaseIdToken(
   token: string,
   projectId: string
 ): Promise<VerifiedFirebaseUser> {

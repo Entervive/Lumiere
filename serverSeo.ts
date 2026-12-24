@@ -231,6 +231,19 @@ const ROOM_NOINDEX_SEO: RouteSeoSpec = {
   noscriptNote: 'Enable JavaScript to join this screening room.',
 };
 
+const TV_PAIR_NOINDEX_SEO: RouteSeoSpec = {
+  ...HOME_SEO,
+  title: 'Sign in on TV — Lumaire',
+  description:
+    'Enter the code shown on your Google TV to connect your read-only Google Drive library to Lumaire.',
+  robots: 'noindex, nofollow',
+  canonical: `${SITE_ORIGIN}/tv`,
+  alternates: [],
+  noscriptHeading: 'Sign in on TV — Lumaire',
+  noscriptSummary: 'Pair your Google TV or Android TV device with your Lumaire account.',
+  noscriptNote: 'Enable JavaScript to approve your TV pairing code.',
+};
+
 function escapeHtmlAttr(value: string): string {
   return value
     .replace(/&/g, '&amp;')
@@ -244,6 +257,9 @@ export function resolveRouteSeo(pathname: string, hasRoomParam: boolean): RouteS
     return ROOM_NOINDEX_SEO;
   }
   const clean = pathname.replace(/\/+$/, '').toLowerCase() || '/';
+  if (clean === '/tv') {
+    return TV_PAIR_NOINDEX_SEO;
+  }
   switch (clean) {
     case '/privacy':
     case '/privacy-policy':
