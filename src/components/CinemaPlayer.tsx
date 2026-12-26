@@ -154,9 +154,17 @@ export function CinemaPlayer({
 
   // Playback state
   const [playbackMode, setPlaybackMode] = useState<PlaybackMode>('direct');
+  const triedModesRef = useRef<Set<PlaybackMode>>(new Set());
+  const audioCheckDoneRef = useRef(false);
+  const blackScreenCheckedRef = useRef(false);
+  const blackScreenTimerRef = useRef<number | null>(null);
   const [transcodeStartSec, setTranscodeStartSec] = useState(0);
   const [probeInfo, setProbeInfo] = useState<ProbeInfo | null>(null);
   const [isProbing, setIsProbing] = useState(false);
+
+  useEffect(() => {
+    triedModesRef.current.add(playbackMode);
+  }, [playbackMode]);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [isBuffering, setIsBuffering] = useState(true);
@@ -464,6 +472,13 @@ export function CinemaPlayer({
   // Reset state when switching Drive file / episode
   useEffect(() => {
     hasSeekedInitial.current = false;
+    triedModesRef.current.clear();
+    audioCheckDoneRef.current = false;
+    blackScreenCheckedRef.current = false;
+    if (blackScreenTimerRef.current) {
+      window.clearTimeout(blackScreenTimerRef.current);
+      blackScreenTimerRef.current = null;
+    }
     setErrorMsg(null);
     setIsBuffering(true);
     setTranscodeStartSec(0);
@@ -471,20 +486,24 @@ export function CinemaPlayer({
     setNextCountdown(null);
     setShowEpisodeDrawer(false);
     setProbeInfo(null);
+    setPlaybackMode('direct');
 
     const dur = file?.durationMs
       ? file.durationMs / 1000
       : roomMedia?.durationSec || 0;
     setKnownDuration(dur);
 
-    // Heuristic: auto-start MKV/AVI/M2TS probe before failing directly
-    const filename = file?.name || roomMedia?.subtitleLabel || '';
-    if (/\.(mkv|avi|m2ts|ts|flv|wmv)$/i.test(filename) && probeUrl) {
+    let abortController: AbortController | null = null;
+    let probeDone = false;
+
+    // Probe all Drive-backed videos (including MP4/MOV which can contain HEVC/10-bit/AC3)
+    if (probeUrl) {
+      abortController = new AbortController();
       setIsProbing(true);
-      fetch(probeUrl)
+      fetch(probeUrl, { signal: abortController.signal })
         .then((r) => (r.ok ? r.json() : null))
         .then((info: ProbeInfo | null) => {
-          if (!info) return;
+          if (abortController?.signal.aborted || !info) return;
           setProbeInfo(info);
           if (info.durationSec > 0) setKnownDuration(info.durationSec);
           if (info.recommendedMode !== 'direct') {
@@ -497,9 +516,12 @@ export function CinemaPlayer({
           }
         })
         .catch(() => {})
-        .finally(() => setIsProbing(false));
+        .finally(() => {
+          probeDone = true;
+          if (!abortController?.signal.aborted) setIsProbing(false);
+        });
     } else {
-      setPlaybackMode('direct');
+      setIsProbing(false);
     }
 
     if (customSource?.localSubtitleUrl) {
@@ -533,13 +555,23 @@ export function CinemaPlayer({
         })
       );
     }
+
+    return () => {
+      if (abortController && !probeDone) {
+        abortController.abort();
+      }
+      if (blackScreenTimerRef.current) {
+        window.clearTimeout(blackScreenTimerRef.current);
+        blackScreenTimerRef.current = null;
+      }
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [file?.id, customSource?.url, probeUrl]);
 
-  // Attach HLS.js for .m3u8 streams
+  // Attach HLS.js for .m3u8 streams (defer until initial codec probe finishes to avoid wasted direct download)
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || !mediaSrc) return;
+    if (!video || !mediaSrc || isProbing) return;
 
     if (hlsRef.current) {
       hlsRef.current.destroy();
@@ -577,7 +609,7 @@ export function CinemaPlayer({
         hlsRef.current = null;
       }
     };
-  }, [mediaSrc, isHlsSource]);
+  }, [mediaSrc, isHlsSource, isProbing]);
 
   // Web Audio boost & stereo balance setup
   useEffect(() => {
@@ -1233,23 +1265,40 @@ export function CinemaPlayer({
 
   const handleVideoError = async () => {
     setIsBuffering(false);
-    // Auto-fallback to server compatibility mode once for Drive files
-    if (supportsTranscoding && playbackMode === 'direct') {
-      try {
-        if (mediaSrc) {
-          const probe = await fetch(mediaSrc, { headers: { Range: 'bytes=0-1' } });
-          if (probe.status === 401 && onSessionExpired) {
-            onSessionExpired();
-            return;
+    // Auto-cycle through untried playback modes for Drive files
+    if (supportsTranscoding) {
+      if (playbackMode === 'direct') {
+        try {
+          if (mediaSrc) {
+            const probe = await fetch(mediaSrc, { headers: { Range: 'bytes=0-1' } });
+            if (probe.status === 401 && onSessionExpired) {
+              onSessionExpired();
+              return;
+            }
           }
+        } catch {
+          // continue to auto-fallback
         }
-      } catch {
-        // continue to auto-transcode
       }
-      const fallbackPos = initialProgress && initialProgress.positionSec >= 10 && !initialProgress.completed ? initialProgress.positionSec : 0;
-      setTranscodeStartSec(fallbackPos);
-      setPlaybackMode('transcode');
-      return;
+      triedModesRef.current.add(playbackMode);
+      const nextMode = (['direct', 'audio-remux', 'transcode'] as PlaybackMode[]).find(
+        (m) => m !== playbackMode && !triedModesRef.current.has(m)
+      );
+      if (nextMode) {
+        triedModesRef.current.add(nextMode);
+        const curPos = isTranscodeMode
+          ? transcodeStartSec + (videoRef.current?.currentTime || 0)
+          : videoRef.current?.currentTime || 0;
+        const resumePos =
+          curPos > 1
+            ? curPos
+            : initialProgress && initialProgress.positionSec >= 10 && !initialProgress.completed
+            ? initialProgress.positionSec
+            : 0;
+        setTranscodeStartSec(nextMode === 'direct' ? 0 : resumePos);
+        setPlaybackMode(nextMode);
+        return;
+      }
     }
 
     setErrorMsg(
@@ -1509,12 +1558,86 @@ export function CinemaPlayer({
             }
             applySubtitleTiming(enhancements.subtitleStyle.delaySec);
           }}
+          onLoadedData={() => {
+            const video = videoRef.current;
+            if (!video || !supportsTranscoding || playbackMode === 'transcode' || blackScreenCheckedRef.current) return;
+            if (video.readyState >= 2 && (video.videoWidth === 0 || video.videoHeight === 0)) {
+              blackScreenCheckedRef.current = true;
+              const curPos = isTranscodeMode ? transcodeStartSec + video.currentTime : video.currentTime;
+              const resumePos =
+                curPos > 1
+                  ? curPos
+                  : initialProgress && initialProgress.positionSec >= 10 && !initialProgress.completed
+                  ? initialProgress.positionSec
+                  : 0;
+              triedModesRef.current.add(playbackMode);
+              setTranscodeStartSec(resumePos);
+              setPlaybackMode('transcode');
+            }
+          }}
+          onPlaying={() => {
+            if (blackScreenTimerRef.current) window.clearTimeout(blackScreenTimerRef.current);
+            if (!supportsTranscoding || playbackMode === 'transcode' || blackScreenCheckedRef.current) return;
+            blackScreenTimerRef.current = window.setTimeout(() => {
+              const video = videoRef.current;
+              if (!video || video.paused || blackScreenCheckedRef.current) return;
+              if (video.readyState >= 2 && (video.videoWidth === 0 || video.videoHeight === 0)) {
+                blackScreenCheckedRef.current = true;
+                const curPos = isTranscodeMode ? transcodeStartSec + video.currentTime : video.currentTime;
+                triedModesRef.current.add(playbackMode);
+                setTranscodeStartSec(curPos > 1 ? curPos : 0);
+                setPlaybackMode('transcode');
+              }
+            }, 900);
+          }}
           onTimeUpdate={() => {
             const video = videoRef.current;
             if (!video) return;
             setCurrentTime(video.currentTime);
             if (!isTranscodeMode && video.buffered.length > 0) {
               setBufferedEnd(video.buffered.end(video.buffered.length - 1));
+            }
+            // Runtime silent-audio check for Direct Play files with unsupported audio codec (e.g. AC3/DTS/EAC3)
+            if (
+              supportsTranscoding &&
+              playbackMode === 'direct' &&
+              !audioCheckDoneRef.current &&
+              !video.paused &&
+              !video.muted &&
+              video.volume > 0 &&
+              video.currentTime >= 2.0
+            ) {
+              const vAny = video as HTMLVideoElement & {
+                webkitAudioDecodedByteCount?: number;
+                webkitVideoDecodedByteCount?: number;
+                audioTracks?: { length: number };
+              };
+              const hasAudioEvidence =
+                Boolean(probeInfo?.audioCodec) ||
+                (typeof vAny.webkitVideoDecodedByteCount === 'number' && vAny.webkitVideoDecodedByteCount > 0);
+              if (hasAudioEvidence) {
+                const zeroDecodedAudio =
+                  typeof vAny.webkitAudioDecodedByteCount === 'number' &&
+                  vAny.webkitAudioDecodedByteCount === 0;
+                const emptyAudioTracks =
+                  vAny.audioTracks !== undefined && vAny.audioTracks.length === 0;
+                if (zeroDecodedAudio || emptyAudioTracks) {
+                  audioCheckDoneRef.current = true;
+                  triedModesRef.current.add('direct');
+                  const nextMode = (['audio-remux', 'transcode'] as PlaybackMode[]).find(
+                    (m) => !triedModesRef.current.has(m)
+                  );
+                  if (nextMode) {
+                    triedModesRef.current.add(nextMode);
+                    setTranscodeStartSec(video.currentTime);
+                    setPlaybackMode(nextMode);
+                    return;
+                  }
+                }
+              }
+              if (video.currentTime >= 4.0) {
+                audioCheckDoneRef.current = true;
+              }
             }
             // Gentle periodic host heartbeat so late joiners stay closely aligned
             if (
@@ -1526,6 +1649,10 @@ export function CinemaPlayer({
             }
           }}
           onEnded={() => {
+            if (isTranscodeMode && knownDuration > 60 && effectiveTime < knownDuration - 15) {
+              void handleVideoError();
+              return;
+            }
             setIsPlaying(false);
             if (file && onSaveProgress) onSaveProgress(file.id, effectiveDuration, effectiveDuration, true);
             emitPlaybackState(false, effectiveDuration);

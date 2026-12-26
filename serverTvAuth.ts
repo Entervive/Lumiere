@@ -10,11 +10,21 @@ const POLL_INTERVAL_MS = 2000;
 const MAX_PAIR_SESSIONS = 100;
 const RATE_WINDOW_MS = 10 * 60 * 1000;
 
+interface ConnectedFolderPayload {
+  id: string;
+  name: string;
+  driveName?: string;
+  isAllVideos?: boolean;
+  selectedAt: string;
+  lastSyncedAt?: string;
+}
+
 interface ApprovedTvPayload {
   driveAccessToken: string;
   firebaseIdToken: string;
   mediaSessionId: string;
   mediaSessionExpiresAt: number;
+  connectedFolders: ConnectedFolderPayload[];
   user: {
     uid: string;
     email?: string;
@@ -41,6 +51,7 @@ export interface TvAuthDeps {
     sessionId: string;
     expiresAt: number;
   };
+  resolveDriveTokenFromRequest?: (req: Request) => string | null;
 }
 
 const sessionsById = new Map<string, TvPairingSession>();
@@ -234,9 +245,32 @@ export function registerTvAuthRoutes(app: Express, deps: TvAuthDeps): void {
     const code = normalizeCode(req.body?.code);
     const firebaseIdToken =
       typeof req.body?.firebaseIdToken === 'string' ? req.body.firebaseIdToken.trim() : '';
-    const driveAccessToken =
+    const bodyDriveToken =
       typeof req.body?.driveAccessToken === 'string' ? req.body.driveAccessToken.trim() : '';
+    const driveAccessToken = bodyDriveToken || (deps.resolveDriveTokenFromRequest?.(req) || '').trim();
     const requestedDisplayName = cleanText(req.body?.displayName, 80);
+
+    const rawFolders = Array.isArray(req.body?.connectedFolders) ? req.body.connectedFolders : [];
+    const connectedFolders: ConnectedFolderPayload[] = rawFolders
+      .filter((f: unknown): f is Record<string, unknown> => Boolean(f && typeof f === 'object'))
+      .slice(0, 50)
+      .map((f: Record<string, unknown>): ConnectedFolderPayload | null => {
+        const id = cleanText(f.id, 128);
+        const name = cleanText(f.name, 200);
+        if (!id || !name) return null;
+        const out: ConnectedFolderPayload = {
+          id,
+          name,
+          selectedAt: cleanText(f.selectedAt, 64, new Date().toISOString()),
+        };
+        const driveName = cleanText(f.driveName, 160);
+        if (driveName) out.driveName = driveName;
+        if (typeof f.isAllVideos === 'boolean') out.isAllVideos = f.isAllVideos;
+        const lastSyncedAt = cleanText(f.lastSyncedAt, 64);
+        if (lastSyncedAt) out.lastSyncedAt = lastSyncedAt;
+        return out;
+      })
+      .filter((f: ConnectedFolderPayload | null): f is ConnectedFolderPayload => f !== null);
 
     if (!CODE_RE.test(code)) {
       res.status(400).json({ error: 'Invalid 6-character TV code.' });
@@ -298,6 +332,7 @@ export function registerTvAuthRoutes(app: Express, deps: TvAuthDeps): void {
         firebaseIdToken,
         mediaSessionId: mediaSession.sessionId,
         mediaSessionExpiresAt: mediaSession.expiresAt,
+        connectedFolders,
         user: {
           uid: verifiedUser.uid,
           email,
@@ -359,6 +394,7 @@ export function registerTvAuthRoutes(app: Express, deps: TvAuthDeps): void {
         firebaseIdToken: payload.firebaseIdToken,
         mediaSessionId: payload.mediaSessionId,
         mediaSessionExpiresAt: payload.mediaSessionExpiresAt,
+        connectedFolders: payload.connectedFolders,
         user: payload.user,
       };
       deleteSession(session);

@@ -12,6 +12,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -67,6 +68,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -142,8 +144,22 @@ fun MobilePlayerScreen(
     var showEpisodesSheet by remember { mutableStateOf(false) }
     var selectedSubLang by remember { mutableStateOf("eng") }
     var dismissedUpNext by remember(playback.file.id) { mutableStateOf(false) }
-    var autoRemuxTriedForFile by remember(playback.file.id) { mutableStateOf(false) }
+    var triedModes by remember(playback.file.id) { mutableStateOf(emptySet<PlaybackMode>()) }
+    var autoCycleEnabled by remember(playback.file.id) { mutableStateOf(true) }
     var nextCountdownSec by remember(playback.file.id) { mutableIntStateOf(8) }
+    var seekFeedbackSide by remember { mutableStateOf<String?>(null) }
+    var seekFeedbackTotalSec by remember { mutableIntStateOf(0) }
+    var seekFeedbackNonce by remember { mutableLongStateOf(0L) }
+    var isSpeedHoldActive by remember { mutableStateOf(false) }
+    var speedBeforeHold by remember { mutableStateOf(defaultSpeed) }
+
+    LaunchedEffect(seekFeedbackNonce) {
+        if (seekFeedbackNonce > 0L) {
+            delay(750L)
+            seekFeedbackSide = null
+            seekFeedbackTotalSec = 0
+        }
+    }
 
     fun exitPlayer() {
         val pos = engine.snapshot.value.positionMs / 1000.0
@@ -186,11 +202,15 @@ fun MobilePlayerScreen(
     // Always stop playback when leaving the player composable to prevent ghost audio
     DisposableEffect(Unit) {
         onDispose {
+            if (isSpeedHoldActive) {
+                engine.setSpeed(speedBeforeHold)
+            }
             engine.stopAndClear()
         }
     }
 
     LaunchedEffect(playback.loadNonce, playback.streamUrl, playback.mode) {
+        triedModes = triedModes + playback.mode
         engine.setSegments(playback.segments, autoSkipIntro, autoSkipRecap)
         engine.load(
             streamUrl = playback.streamUrl,
@@ -206,11 +226,27 @@ fun MobilePlayerScreen(
         pokeControls()
     }
 
-    // Auto-fallback to AUDIO_REMUX if ExoPlayer detects an unsupported audio track (e.g. AC3/DTS/TrueHD in MKV)
-    LaunchedEffect(snap.hasUnsupportedAudio, snap.playbackMode, playback.file.id) {
-        if (snap.hasUnsupportedAudio && snap.playbackMode == PlaybackMode.DIRECT && !autoRemuxTriedForFile) {
-            autoRemuxTriedForFile = true
-            onSwitchMode(PlaybackMode.AUDIO_REMUX, snap.positionMs / 1000.0)
+    // Auto-cycle playback modes on error: DIRECT -> AUDIO_REMUX -> TRANSCODE
+    LaunchedEffect(snap.error, snap.playbackMode, playback.file.id, autoCycleEnabled) {
+        if (autoCycleEnabled && snap.error != null) {
+            val nextMode = listOf(PlaybackMode.DIRECT, PlaybackMode.AUDIO_REMUX, PlaybackMode.TRANSCODE)
+                .firstOrNull { it != snap.playbackMode && it !in triedModes }
+            if (nextMode != null) {
+                triedModes = triedModes + snap.playbackMode + nextMode
+                onSwitchMode(nextMode, snap.positionMs / 1000.0)
+            }
+        }
+    }
+
+    // Auto-fallback when ExoPlayer detects an unsupported audio track in Direct mode (e.g. AC3/DTS/TrueHD in MKV)
+    LaunchedEffect(snap.hasUnsupportedAudio, snap.playbackMode, playback.file.id, autoCycleEnabled) {
+        if (autoCycleEnabled && snap.hasUnsupportedAudio && snap.playbackMode == PlaybackMode.DIRECT) {
+            val nextMode = listOf(PlaybackMode.AUDIO_REMUX, PlaybackMode.TRANSCODE)
+                .firstOrNull { it !in triedModes }
+            if (nextMode != null) {
+                triedModes = triedModes + PlaybackMode.DIRECT + nextMode
+                onSwitchMode(nextMode, snap.positionMs / 1000.0)
+            }
         }
     }
 
@@ -258,17 +294,7 @@ fun MobilePlayerScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black)
-            .clickable {
-                if (showSubtitlesSheet || showEpisodesSheet) {
-                    showSubtitlesSheet = false
-                    showEpisodesSheet = false
-                } else if (controlsVisible) {
-                    controlsVisible = false
-                } else {
-                    pokeControls()
-                }
-            },
+            .background(Color.Black),
     ) {
         AndroidView(
             factory = { ctx ->
@@ -283,6 +309,140 @@ fun MobilePlayerScreen(
             },
             modifier = Modifier.fillMaxSize(),
         )
+
+        // YouTube-style gesture layer underneath overlay controls:
+        // single tap toggles controls, double-tap left/right seeks -/+10s, hold plays at 2x speed
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onPress = {
+                            try {
+                                tryAwaitRelease()
+                            } finally {
+                                if (isSpeedHoldActive) {
+                                    isSpeedHoldActive = false
+                                    engine.setSpeed(speedBeforeHold)
+                                }
+                            }
+                        },
+                        onTap = {
+                            if (showSubtitlesSheet || showEpisodesSheet) {
+                                showSubtitlesSheet = false
+                                showEpisodesSheet = false
+                            } else if (controlsVisible) {
+                                controlsVisible = false
+                            } else {
+                                pokeControls()
+                            }
+                        },
+                        onDoubleTap = { offset ->
+                            if (showSubtitlesSheet || showEpisodesSheet) return@detectTapGestures
+                            val width = size.width.toFloat().coerceAtLeast(1f)
+                            val ratio = offset.x / width
+                            when {
+                                ratio < 0.4f -> {
+                                    engine.seekBy(-10_000L)
+                                    seekFeedbackTotalSec = if (seekFeedbackSide == "left") seekFeedbackTotalSec + 10 else 10
+                                    seekFeedbackSide = "left"
+                                    seekFeedbackNonce = System.currentTimeMillis()
+                                }
+                                ratio > 0.6f -> {
+                                    engine.seekBy(10_000L)
+                                    seekFeedbackTotalSec = if (seekFeedbackSide == "right") seekFeedbackTotalSec + 10 else 10
+                                    seekFeedbackSide = "right"
+                                    seekFeedbackNonce = System.currentTimeMillis()
+                                }
+                                else -> {
+                                    engine.togglePlayPause()
+                                }
+                            }
+                        },
+                        onLongPress = {
+                            if (showSubtitlesSheet || showEpisodesSheet) return@detectTapGestures
+                            if (!isSpeedHoldActive) {
+                                speedBeforeHold = engine.snapshot.value.playbackSpeed
+                                isSpeedHoldActive = true
+                                engine.setSpeed(2.0f)
+                            }
+                        },
+                    )
+                },
+        )
+
+        // Left / right double-tap seek indicator pill
+        AnimatedVisibility(
+            visible = seekFeedbackSide == "left",
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.CenterStart)
+                .padding(start = 48.dp),
+        ) {
+            Surface(
+                color = Color(0xBB050505),
+                shape = RoundedCornerShape(24.dp),
+                modifier = Modifier.border(1.dp, LumaireColors.CinemaAmber.copy(alpha = 0.5f), RoundedCornerShape(24.dp)),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(Icons.Default.Replay10, contentDescription = null, tint = LumaireColors.CinemaAmber, modifier = Modifier.size(22.dp))
+                    Text("-${seekFeedbackTotalSec}s", color = LumaireColors.CinemaInk, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                }
+            }
+        }
+
+        AnimatedVisibility(
+            visible = seekFeedbackSide == "right",
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .padding(end = 48.dp),
+        ) {
+            Surface(
+                color = Color(0xBB050505),
+                shape = RoundedCornerShape(24.dp),
+                modifier = Modifier.border(1.dp, LumaireColors.CinemaAmber.copy(alpha = 0.5f), RoundedCornerShape(24.dp)),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("+${seekFeedbackTotalSec}s", color = LumaireColors.CinemaInk, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Icon(Icons.Default.Forward10, contentDescription = null, tint = LumaireColors.CinemaAmber, modifier = Modifier.size(22.dp))
+                }
+            }
+        }
+
+        // 2x Speed hold indicator pill
+        AnimatedVisibility(
+            visible = isSpeedHoldActive,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 24.dp),
+        ) {
+            Surface(
+                color = Color(0xCC050505),
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier.border(1.dp, LumaireColors.CinemaAmber, RoundedCornerShape(20.dp)),
+            ) {
+                Text(
+                    text = "2× Speed",
+                    color = LumaireColors.CinemaAmber,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                )
+            }
+        }
 
         if (snap.isBuffering && snap.error == null) {
             CircularProgressIndicator(
@@ -404,7 +564,7 @@ fun MobilePlayerScreen(
                         Icon(
                             Icons.Default.ClosedCaption,
                             "Subtitles",
-                            tint = if (snap.subtitlesEnabled && (playback.subtitleUrl != null || snap.availableTextTracks.isNotEmpty())) {
+                            tint = if (snap.subtitlesEnabled && (playback.subtitleUrl != null || snap.selectedSubtitleId != null)) {
                                 LumaireColors.CinemaAmber
                             } else {
                                 LumaireColors.CinemaInk
@@ -525,6 +685,7 @@ fun MobilePlayerScreen(
                                 modifier = Modifier
                                     .clickable {
                                         pokeControls()
+                                        autoCycleEnabled = false
                                         onSwitchMode(mode, snap.positionMs / 1000.0)
                                     }
                                     .padding(horizontal = 8.dp, vertical = 4.dp),

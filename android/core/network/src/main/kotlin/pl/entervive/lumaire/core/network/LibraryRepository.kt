@@ -128,11 +128,32 @@ class LibraryRepository(context: Context) {
         api.revokeMediaSession(oldSession)
     }
 
-    suspend fun hydrateAfterSignIn(autoSyncDrive: Boolean = true) {
+    fun seedFoldersIfEmpty(folders: List<ConnectedFolder>) {
+        if (folders.isEmpty() || _state.value.folders.isNotEmpty()) return
+        prefs.saveFolders(folders)
+        _state.value = _state.value.copy(folders = folders)
+    }
+
+    suspend fun hydrateAfterSignIn(
+        autoSyncDrive: Boolean = true,
+        fallbackToAllVideos: Boolean = false,
+    ) {
         runCloudSync()
         val folders = _state.value.folders
-        if (autoSyncDrive && folders.isNotEmpty()) {
+        if (!autoSyncDrive) return
+        if (folders.isNotEmpty()) {
             syncDrive(folders)
+        } else if (fallbackToAllVideos) {
+            syncDrive(
+                listOf(
+                    ConnectedFolder(
+                        id = "all-videos",
+                        name = "All Drive Videos",
+                        isAllVideos = true,
+                        selectedAt = java.time.Instant.now().toString(),
+                    ),
+                ),
+            )
         }
     }
 

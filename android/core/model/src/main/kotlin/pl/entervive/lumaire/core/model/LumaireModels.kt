@@ -413,6 +413,7 @@ data class TvPollResponse(
     val firebaseIdToken: String? = null,
     val mediaSessionId: String? = null,
     val mediaSessionExpiresAt: Long? = null,
+    val connectedFolders: List<ConnectedFolder> = emptyList(),
     val user: LumaireUser? = null,
     val error: String? = null,
 )

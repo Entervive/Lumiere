@@ -526,22 +526,46 @@ async function fsGetDoc(
 async function fsListCollection(
   cfg: FirebaseConfigInfo,
   idToken: string,
-  collectionPath: string,
+  uid: string,
+  collectionId: string,
   pageSize = 300
 ): Promise<Array<Record<string, unknown>>> {
-  const url = `${firestoreBaseUrl(cfg)}/${collectionPath}?pageSize=${Math.min(500, Math.max(1, pageSize))}`;
+  const url = `${firestoreBaseUrl(cfg)}/users/${encodeURIComponent(uid)}:runQuery`;
+  const limit = Math.min(500, Math.max(1, pageSize));
   const res = await fetch(url, {
-    headers: { Authorization: `Bearer ${idToken}` },
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      structuredQuery: {
+        from: [{ collectionId }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: 'ownerId' },
+            op: 'EQUAL',
+            value: { stringValue: uid },
+          },
+        },
+        limit,
+      },
+    }),
   });
   if (res.status === 404) return [];
   if (!res.ok) {
     const txt = await res.text().catch(() => '');
     throw new Error(`Firestore list failed (${res.status}): ${txt.slice(0, 180)}`);
   }
-  const json = (await res.json()) as {
-    documents?: Array<{ name?: string; fields?: Record<string, FsValue> }>;
-  };
-  return (json.documents || []).map((d) => fromFsDoc(d));
+  const rows = (await res.json()) as Array<{
+    document?: { name?: string; fields?: Record<string, FsValue> };
+  }>;
+  if (!Array.isArray(rows)) return [];
+  const out: Array<Record<string, unknown>> = [];
+  for (const row of rows) {
+    if (row?.document) out.push(fromFsDoc(row.document));
+  }
+  return out;
 }
 
 async function fsCommitWrites(
@@ -608,6 +632,7 @@ function parseSinceQuery(req: Request): number {
 
 function handleApiError(res: Response, err: unknown): void {
   const msg = err instanceof Error ? err.message : 'Sync request failed.';
+  console.error('Sync API error:', msg);
   if (msg.toLowerCase().includes('quota exceeded')) {
     res.status(429).json({
       error: 'Daily Firestore free-tier quota exceeded. Try again after midnight Pacific.',
@@ -736,11 +761,11 @@ export function registerSyncApiRoutes(app: Express, baseDir: string): void {
       const [preferences, progress, seriesState, collections, itemMeta, artwork] =
         await Promise.all([
           fsGetDoc(cfg, user.idToken, `users/${user.uid}/config/preferences`),
-          fsListCollection(cfg, user.idToken, `users/${user.uid}/progress`, 500),
-          fsListCollection(cfg, user.idToken, `users/${user.uid}/seriesState`, 300),
-          fsListCollection(cfg, user.idToken, `users/${user.uid}/collections`, 200),
-          fsListCollection(cfg, user.idToken, `users/${user.uid}/itemMeta`, 500),
-          fsListCollection(cfg, user.idToken, `users/${user.uid}/artwork`, 500),
+          fsListCollection(cfg, user.idToken, user.uid, 'progress', 500),
+          fsListCollection(cfg, user.idToken, user.uid, 'seriesState', 300),
+          fsListCollection(cfg, user.idToken, user.uid, 'collections', 200),
+          fsListCollection(cfg, user.idToken, user.uid, 'itemMeta', 500),
+          fsListCollection(cfg, user.idToken, user.uid, 'artwork', 500),
         ]);
 
       const prefUpdatedAt = preferences ? Number(preferences.updatedAt) || 0 : 0;
@@ -794,7 +819,7 @@ export function registerSyncApiRoutes(app: Express, baseDir: string): void {
     const user = req.syncUser!;
     const since = parseSinceQuery(req);
     try {
-      const items = await fsListCollection(cfg, user.idToken, `users/${user.uid}/progress`, 500);
+      const items = await fsListCollection(cfg, user.idToken, user.uid, 'progress', 500);
       res.json({ progress: filterSince(items, since), serverNow: Date.now() });
     } catch (err) {
       handleApiError(res, err);
@@ -836,7 +861,7 @@ export function registerSyncApiRoutes(app: Express, baseDir: string): void {
     const user = req.syncUser!;
     const since = parseSinceQuery(req);
     try {
-      const items = await fsListCollection(cfg, user.idToken, `users/${user.uid}/seriesState`, 300);
+      const items = await fsListCollection(cfg, user.idToken, user.uid, 'seriesState', 300);
       res.json({ seriesState: filterSince(items, since), serverNow: Date.now() });
     } catch (err) {
       handleApiError(res, err);
@@ -870,7 +895,7 @@ export function registerSyncApiRoutes(app: Express, baseDir: string): void {
     const user = req.syncUser!;
     const since = parseSinceQuery(req);
     try {
-      const items = await fsListCollection(cfg, user.idToken, `users/${user.uid}/collections`, 200);
+      const items = await fsListCollection(cfg, user.idToken, user.uid, 'collections', 200);
       res.json({ collections: filterSince(items, since), serverNow: Date.now() });
     } catch (err) {
       handleApiError(res, err);
@@ -932,7 +957,7 @@ export function registerSyncApiRoutes(app: Express, baseDir: string): void {
     const user = req.syncUser!;
     const since = parseSinceQuery(req);
     try {
-      const items = await fsListCollection(cfg, user.idToken, `users/${user.uid}/itemMeta`, 500);
+      const items = await fsListCollection(cfg, user.idToken, user.uid, 'itemMeta', 500);
       res.json({ itemMeta: filterSince(items, since), serverNow: Date.now() });
     } catch (err) {
       handleApiError(res, err);
@@ -966,7 +991,7 @@ export function registerSyncApiRoutes(app: Express, baseDir: string): void {
     const user = req.syncUser!;
     const since = parseSinceQuery(req);
     try {
-      const items = await fsListCollection(cfg, user.idToken, `users/${user.uid}/artwork`, 500);
+      const items = await fsListCollection(cfg, user.idToken, user.uid, 'artwork', 500);
       res.json({ artwork: filterSince(items, since), serverNow: Date.now() });
     } catch (err) {
       handleApiError(res, err);

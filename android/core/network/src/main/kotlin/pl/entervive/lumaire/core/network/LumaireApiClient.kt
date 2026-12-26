@@ -547,12 +547,32 @@ class LumaireApiClient(
         firebaseIdToken: String,
         driveAccessToken: String,
         displayName: String?,
+        connectedFolders: List<ConnectedFolder> = emptyList(),
     ): String = withContext(Dispatchers.IO) {
         val body = buildJsonObject {
             put("code", code.uppercase().filter { it.isLetterOrDigit() }.take(6))
             put("firebaseIdToken", firebaseIdToken)
             put("driveAccessToken", driveAccessToken)
             if (!displayName.isNullOrBlank()) put("displayName", displayName)
+            if (connectedFolders.isNotEmpty()) {
+                put(
+                    "connectedFolders",
+                    buildJsonArray {
+                        for (folder in connectedFolders.take(50)) {
+                            add(
+                                buildJsonObject {
+                                    put("id", folder.id)
+                                    put("name", folder.name)
+                                    folder.driveName?.let { put("driveName", it) }
+                                    folder.isAllVideos?.let { put("isAllVideos", it) }
+                                    if (folder.selectedAt.isNotBlank()) put("selectedAt", folder.selectedAt)
+                                    folder.lastSyncedAt?.let { put("lastSyncedAt", it) }
+                                },
+                            )
+                        }
+                    },
+                )
+            }
         }.toString()
         val req = Request.Builder()
             .url("${baseUrl()}/api/tv-auth/authorize")

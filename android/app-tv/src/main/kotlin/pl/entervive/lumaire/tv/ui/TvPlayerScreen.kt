@@ -76,23 +76,51 @@ fun TvPlayerScreen(
     var controlsVisible by remember { mutableStateOf(true) }
     var lastInteractionMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val focusRequester = remember { FocusRequester() }
+    var triedModes by remember(playback.file.id) { mutableStateOf(emptySet<PlaybackMode>()) }
+    var autoCycleEnabled by remember(playback.file.id) { mutableStateOf(true) }
 
     LaunchedEffect(Unit) {
         focusRequester.requestFocus()
     }
 
     LaunchedEffect(playback.streamUrl, playback.mode) {
+        triedModes = triedModes + playback.mode
         engine.setSegments(playback.segments, autoSkipIntro, autoSkipRecap)
         engine.load(
             streamUrl = playback.streamUrl,
             mimeType = playback.file.mimeType,
             subtitleUrl = playback.subtitleUrl,
-            subtitle = playback.file.subtitles.firstOrNull(),
+            subtitle = if (playback.subtitlesEnabled) playback.file.subtitles.firstOrNull() else null,
+            subtitlesEnabled = playback.subtitlesEnabled,
             startPositionSec = initialPositionSec,
             streamOffsetSec = if (playback.mode != PlaybackMode.DIRECT) initialPositionSec else 0.0,
             playbackMode = playback.mode,
             speed = defaultSpeed,
         )
+    }
+
+    // Auto-cycle playback modes on error: DIRECT -> AUDIO_REMUX -> TRANSCODE
+    LaunchedEffect(snap.error, snap.playbackMode, playback.file.id, autoCycleEnabled) {
+        if (autoCycleEnabled && snap.error != null) {
+            val nextMode = listOf(PlaybackMode.DIRECT, PlaybackMode.AUDIO_REMUX, PlaybackMode.TRANSCODE)
+                .firstOrNull { it != snap.playbackMode && it !in triedModes }
+            if (nextMode != null) {
+                triedModes = triedModes + snap.playbackMode + nextMode
+                onSwitchMode(nextMode, snap.positionMs / 1000.0)
+            }
+        }
+    }
+
+    // Auto-fallback when ExoPlayer detects an unsupported audio track in Direct mode
+    LaunchedEffect(snap.hasUnsupportedAudio, snap.playbackMode, playback.file.id, autoCycleEnabled) {
+        if (autoCycleEnabled && snap.hasUnsupportedAudio && snap.playbackMode == PlaybackMode.DIRECT) {
+            val nextMode = listOf(PlaybackMode.AUDIO_REMUX, PlaybackMode.TRANSCODE)
+                .firstOrNull { it !in triedModes }
+            if (nextMode != null) {
+                triedModes = triedModes + PlaybackMode.DIRECT + nextMode
+                onSwitchMode(nextMode, snap.positionMs / 1000.0)
+            }
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -272,7 +300,10 @@ fun TvPlayerScreen(
                                 PlaybackMode.TRANSCODE -> "Compat"
                             },
                             primary = snap.playbackMode == mode,
-                            onClick = { onSwitchMode(mode, snap.positionMs / 1000.0) },
+                            onClick = {
+                                autoCycleEnabled = false
+                                onSwitchMode(mode, snap.positionMs / 1000.0)
+                            },
                         )
                     }
                     if (nextEpisode != null) {

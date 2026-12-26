@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { ArrowLeft, CheckCircle2, ShieldCheck, Tv } from 'lucide-react';
 import { getAccessToken, getCurrentIdToken, googleSignIn } from '../services/auth';
+import { restoreMediaSession } from '../services/drive';
+import { storage } from '../services/storage';
 import { GoogleSignInButton } from './GoogleSignInButton';
 
 import heroBackdrop from '../assets/images/cinema_connect_hero_1797840438164.webp';
@@ -38,6 +40,17 @@ export function TvPairView({
   const [isAuthorizing, setIsAuthorizing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [approvedDevice, setApprovedDevice] = useState<string | null>(null);
+  const [hasCookieSession, setHasCookieSession] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void restoreMediaSession().then((restored) => {
+      if (!cancelled && restored) setHasCookieSession(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     const cleaned = normalizeCode(codeInput);
@@ -79,17 +92,19 @@ export function TvPairView({
   const submitAuthorization = async (
     code: string,
     firebaseIdToken: string,
-    driveAccessToken: string,
+    driveAccessToken?: string | null,
     displayName?: string | null
   ) => {
     const res = await fetch('/api/tv-auth/authorize', {
       method: 'POST',
+      credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         code,
         firebaseIdToken,
-        driveAccessToken,
+        driveAccessToken: driveAccessToken || undefined,
         displayName: displayName || undefined,
+        connectedFolders: storage.getFolders(),
       }),
     });
     const data = (await res.json().catch(() => ({}))) as {
@@ -113,7 +128,7 @@ export function TvPairView({
       let idToken = await getCurrentIdToken(true);
       let displayName = signedInName;
 
-      if (!accessToken || !idToken) {
+      if ((!accessToken && !hasCookieSession) || !idToken) {
         const result = await googleSignIn();
         accessToken = result.accessToken;
         idToken = await result.user.getIdToken(true);
@@ -157,7 +172,7 @@ export function TvPairView({
     }
   };
 
-  const hasLiveSession = Boolean(signedInEmail && getAccessToken());
+  const hasLiveSession = Boolean(signedInEmail && (getAccessToken() || hasCookieSession));
 
   return (
     <div className="relative min-h-screen w-full bg-[#050505] text-[#f5f5f7] flex flex-col">

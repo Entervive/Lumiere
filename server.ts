@@ -48,7 +48,58 @@ interface MediaSession {
   userEmail?: string;
   createdAt: number;
   expiresAt: number;
+  lastVerifiedAt?: number;
   thumbCache: Map<string, { url: string; cachedAt: number }>;
+}
+
+const MEDIA_SESSION_COOKIE = 'lumaire_media_sid';
+
+function getCookie(req: Request, name: string): string | null {
+  const header = req.headers.cookie;
+  if (!header) return null;
+  const parts = header.split(';');
+  for (const part of parts) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    if (key === name) {
+      try {
+        return decodeURIComponent(part.slice(eqIdx + 1).trim());
+      } catch {
+        return part.slice(eqIdx + 1).trim();
+      }
+    }
+  }
+  return null;
+}
+
+function isSecureRequest(req: Request): boolean {
+  const fwd = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  return IS_PROD || Boolean(req.secure) || fwd === 'https';
+}
+
+function setMediaSessionCookie(req: Request, res: Response, sessionId: string) {
+  const parts = [
+    `${MEDIA_SESSION_COOKIE}=${encodeURIComponent(sessionId)}`,
+    'HttpOnly',
+    'SameSite=Lax',
+    'Path=/',
+    `Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`,
+  ];
+  if (isSecureRequest(req)) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearMediaSessionCookie(req: Request, res: Response) {
+  const parts = [
+    `${MEDIA_SESSION_COOKIE}=`,
+    'HttpOnly',
+    'SameSite=Lax',
+    'Path=/',
+    'Max-Age=0',
+  ];
+  if (isSecureRequest(req)) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
 }
 
 interface InternalStreamGrant {
@@ -419,7 +470,16 @@ async function proxyDriveDirectStream(
   }
 }
 
+const PROBE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const MAX_PROBE_CACHE = 500;
+const probeCache = new Map<string, { info: ProbeInfo; cachedAt: number }>();
+
 async function runFfprobe(accessToken: string, fileId: string): Promise<ProbeInfo> {
+  const cached = probeCache.get(fileId);
+  if (cached && Date.now() - cached.cachedAt < PROBE_CACHE_TTL_MS) {
+    return cached.info;
+  }
+
   const nonce = createInternalGrant(accessToken, fileId);
   const inputUrl = `http://127.0.0.1:${PORT}/api/drive/internal/${nonce}`;
 
@@ -429,6 +489,10 @@ async function runFfprobe(accessToken: string, fileId: string): Promise<ProbeInf
       [
         '-v',
         'error',
+        '-probesize',
+        '3000000',
+        '-analyzeduration',
+        '3000000',
         '-print_format',
         'json',
         '-show_format',
@@ -444,7 +508,7 @@ async function runFfprobe(accessToken: string, fileId: string): Promise<ProbeInf
       proc.kill('SIGKILL');
       internalGrants.delete(nonce);
       reject(new Error('Probe timed out'));
-    }, 18000);
+    }, 12000);
 
     proc.stdout.on('data', (chunk) => {
       stdout += String(chunk);
@@ -469,6 +533,8 @@ async function runFfprobe(accessToken: string, fileId: string): Promise<ProbeInf
           streams?: Array<{
             codec_type?: string;
             codec_name?: string;
+            pix_fmt?: string;
+            profile?: string;
             width?: number;
             height?: number;
           }>;
@@ -478,23 +544,37 @@ async function runFfprobe(accessToken: string, fileId: string): Promise<ProbeInf
         const audio = (parsed.streams || []).find((s) => s.codec_type === 'audio');
         const videoCodec = (video?.codec_name || '').toLowerCase();
         const audioCodec = (audio?.codec_name || '').toLowerCase();
+        const pixFmt = (video?.pix_fmt || '').toLowerCase();
+        const profile = (video?.profile || '').toLowerCase();
         const container = (parsed.format?.format_name || '').toLowerCase();
         const durationSec = Number(parsed.format?.duration || 0) || 0;
 
         const browserVideoCodecs = new Set(['h264', 'vp8', 'vp9', 'av1']);
         const browserAudioCodecs = new Set(['aac', 'mp3', 'opus', 'vorbis', 'flac', '']);
-        const needsVideoTranscode = Boolean(videoCodec && !browserVideoCodecs.has(videoCodec));
+        const unsupportedH264PixFmt =
+          videoCodec === 'h264' &&
+          ((pixFmt !== '' && !['yuv420p', 'yuvj420p', 'nv12'].includes(pixFmt)) ||
+            /10|4:2:2|4:4:4/i.test(profile));
+        const needsVideoTranscode = Boolean(
+          (videoCodec && !browserVideoCodecs.has(videoCodec)) || unsupportedH264PixFmt
+        );
         const needsAudioTranscode = Boolean(audioCodec && !browserAudioCodecs.has(audioCodec));
-        const nonNativeContainer = /matroska|avi|mpegts|flv|wmv/.test(container);
+        const isNativeWebm =
+          container.includes('webm') &&
+          ['vp8', 'vp9', 'av1'].includes(videoCodec) &&
+          (!audioCodec || ['opus', 'vorbis'].includes(audioCodec));
+        const nonNativeContainer =
+          !isNativeWebm && /matroska|avi|mpegts|flv|wmv|asf|mpeg/.test(container);
+        const canRemuxVideoToMp4 = videoCodec === 'h264' && !needsVideoTranscode;
 
         let recommendedMode: ProbeInfo['recommendedMode'] = 'direct';
         if (needsVideoTranscode) {
           recommendedMode = 'transcode';
         } else if (needsAudioTranscode || nonNativeContainer) {
-          recommendedMode = 'audio-remux';
+          recommendedMode = canRemuxVideoToMp4 ? 'audio-remux' : 'transcode';
         }
 
-        resolve({
+        const info: ProbeInfo = {
           videoCodec,
           audioCodec,
           container,
@@ -504,7 +584,13 @@ async function runFfprobe(accessToken: string, fileId: string): Promise<ProbeInf
           needsAudioTranscode,
           needsVideoTranscode,
           recommendedMode,
-        });
+        };
+        if (probeCache.size >= MAX_PROBE_CACHE) {
+          const oldest = probeCache.keys().next().value;
+          if (oldest) probeCache.delete(oldest);
+        }
+        probeCache.set(fileId, { info, cachedAt: Date.now() });
+        resolve(info);
       } catch {
         reject(new Error('Failed to parse media info'));
       }
@@ -529,11 +615,21 @@ function streamFfmpegTranscode(
   const nonce = createInternalGrant(accessToken, fileId);
   const inputUrl = `http://127.0.0.1:${PORT}/api/drive/internal/${nonce}`;
 
-  const args: string[] = ['-hide_banner', '-loglevel', 'error'];
+  const args: string[] = [
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-probesize',
+    '3000000',
+    '-analyzeduration',
+    '3000000',
+    '-fflags',
+    '+genpts+discardcorrupt',
+  ];
   if (startSec > 0.25) {
     args.push('-ss', startSec.toFixed(2));
   }
-  args.push('-i', inputUrl, '-map', '0:v:0', '-map', '0:a:0?');
+  args.push('-i', inputUrl, '-map', '0:v:0', '-map', '0:a:0?', '-sn', '-dn');
 
   if (mode === 'audio-remux') {
     args.push('-c:v', 'copy');
@@ -542,29 +638,49 @@ function streamFfmpegTranscode(
       '-c:v',
       'libx264',
       '-preset',
-      'veryfast',
+      'superfast',
       '-crf',
       '23',
       '-pix_fmt',
       'yuv420p',
+      '-profile:v',
+      'high',
+      '-level:v',
+      '4.1',
+      '-vf',
+      'scale=trunc(iw/2)*2:trunc(ih/2)*2',
       '-maxrate',
       '6500k',
       '-bufsize',
       '13000k',
       '-g',
-      '48'
+      '48',
+      '-keyint_min',
+      '48',
+      '-sc_threshold',
+      '0',
+      '-threads',
+      '0'
     );
   }
 
   args.push(
     '-c:a',
     'aac',
+    '-ar',
+    '48000',
     '-b:a',
     mode === 'audio-remux' ? '192k' : '160k',
     '-ac',
     '2',
+    '-avoid_negative_ts',
+    'make_zero',
+    '-max_muxing_queue_size',
+    '2048',
     '-movflags',
     'frag_keyframe+empty_moov+default_base_moof',
+    '-flush_packets',
+    '1',
     '-f',
     'mp4',
     'pipe:1'
@@ -666,9 +782,12 @@ async function startServer() {
         userEmail: verifyData.user?.emailAddress,
         createdAt: now,
         expiresAt: now + SESSION_TTL_MS,
+        lastVerifiedAt: now,
         thumbCache: new Map(),
       });
 
+      setMediaSessionCookie(req, res, sessionId);
+      res.setHeader('Cache-Control', 'no-store');
       res.json({ sessionId, expiresAt: now + SESSION_TTL_MS });
     } catch (err) {
       console.error('Error creating media session:', err);
@@ -676,23 +795,119 @@ async function startServer() {
     }
   });
 
+  // Restore opaque server-memory media session from HttpOnly cookie on page reload
+  app.get('/api/drive/media-session/current', async (req: Request, res: Response) => {
+    const sid = getCookie(req, MEDIA_SESSION_COOKIE);
+    const session = sid ? getValidSession(sid) : null;
+    if (!sid || !session) {
+      if (sid) clearMediaSessionCookie(req, res);
+      res.status(401).json({ error: 'No active media session.' });
+      return;
+    }
+
+    const now = Date.now();
+    if (!session.lastVerifiedAt || now - session.lastVerifiedAt > 5 * 60 * 1000) {
+      try {
+        const verifyRes = await fetch(
+          'https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)',
+          {
+            headers: { Authorization: `Bearer ${session.accessToken}` },
+            signal: AbortSignal.timeout(5000),
+          }
+        );
+        if (!verifyRes.ok) {
+          sessions.delete(sid);
+          clearMediaSessionCookie(req, res);
+          res.status(401).json({ error: 'Google Drive session expired.' });
+          return;
+        }
+        session.lastVerifiedAt = now;
+      } catch {
+        // Keep session if Google check transiently fails
+      }
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      sessionId: sid,
+      userEmail: session.userEmail,
+      expiresAt: session.expiresAt,
+    });
+  });
+
+  const revokeSessionById = (sessionId: string) => {
+    sessions.delete(sessionId);
+    for (const [roomId, room] of rooms.entries()) {
+      if (room.hostSessionId === sessionId) {
+        closeRoom(roomId, 'The host signed out.');
+      }
+    }
+    for (const [token, grant] of castGrants.entries()) {
+      if (grant.hostSessionId === sessionId) {
+        castGrants.delete(token);
+      }
+    }
+  };
+
+  // Revoke session from cookie (when client has no sessionId in memory)
+  app.delete('/api/drive/media-session', (req: Request, res: Response) => {
+    const sid = getCookie(req, MEDIA_SESSION_COOKIE);
+    if (sid && sessions.has(sid)) revokeSessionById(sid);
+    clearMediaSessionCookie(req, res);
+    res.status(204).end();
+  });
+
   // Revoke session and close any Watch Together rooms hosted by this session
   app.delete('/api/drive/media-session/:sessionId', (req: Request, res: Response) => {
     const { sessionId } = req.params;
     if (sessionId && sessions.has(sessionId)) {
-      sessions.delete(sessionId);
-      for (const [roomId, room] of rooms.entries()) {
-        if (room.hostSessionId === sessionId) {
-          closeRoom(roomId, 'The host signed out.');
-        }
-      }
-      for (const [token, grant] of castGrants.entries()) {
-        if (grant.hostSessionId === sessionId) {
-          castGrants.delete(token);
-        }
-      }
+      revokeSessionById(sessionId);
     }
+    clearMediaSessionCookie(req, res);
     res.status(204).end();
+  });
+
+  // Read-only Google Drive v3 JSON proxy using opaque server-side session
+  app.get('/api/drive/api/:sessionId/*', async (req: Request, res: Response) => {
+    const { sessionId } = req.params;
+    const session = getValidSession(sessionId);
+    if (!session) {
+      res.status(401).json({ error: 'Media session expired. Please reconnect Google Drive.' });
+      return;
+    }
+
+    const resource = String((req.params as Record<string, string>)[0] || '').replace(/^\/+/, '');
+    if (!/^(drives|files|files\/[a-zA-Z0-9_-]{1,128}|about)$/.test(resource)) {
+      res.status(400).json({ error: 'Unsupported Drive API resource.' });
+      return;
+    }
+    if (String(req.query.alt || '').toLowerCase() === 'media') {
+      res.status(400).json({ error: 'Use the streaming endpoint for file media.' });
+      return;
+    }
+
+    const qIdx = req.originalUrl.indexOf('?');
+    const qs = qIdx >= 0 ? req.originalUrl.slice(qIdx) : '';
+    try {
+      const upstream = await fetch(`https://www.googleapis.com/drive/v3/${resource}${qs}`, {
+        headers: { Authorization: `Bearer ${session.accessToken}` },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (upstream.status === 401) {
+        revokeSessionById(sessionId);
+        clearMediaSessionCookie(req, res);
+        res.status(401).json({ error: 'Google Drive session expired.' });
+        return;
+      }
+      const text = await upstream.text();
+      res.status(upstream.status);
+      res.setHeader('Content-Type', upstream.headers.get('content-type') || 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(text);
+    } catch (err) {
+      console.error('Drive API proxy error:', err);
+      res.status(502).json({ error: 'Unable to reach Google Drive.' });
+    }
   });
 
   // Direct HTTP 206 Byte-Range streaming proxy
@@ -2544,9 +2759,15 @@ async function startServer() {
         userEmail,
         createdAt: now,
         expiresAt: now + SESSION_TTL_MS,
+        lastVerifiedAt: now,
         thumbCache: new Map(),
       });
       return { sessionId, expiresAt: now + SESSION_TTL_MS };
+    },
+    resolveDriveTokenFromRequest: (req: Request) => {
+      const sid = getCookie(req, MEDIA_SESSION_COOKIE);
+      const s = sid ? getValidSession(sid) : null;
+      return s?.accessToken || null;
     },
   });
 

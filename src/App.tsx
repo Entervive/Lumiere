@@ -41,6 +41,7 @@ import { lookupArtworkMetadata } from './services/metadata';
 import {
   AuthExpiredError,
   createMediaSession,
+  restoreMediaSession,
   revokeMediaSession,
   syncDriveLibrary,
 } from './services/drive';
@@ -139,8 +140,10 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const [driveNeedsReconnect, setDriveNeedsReconnect] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const driveCredential = accessToken || (sessionId ? `session:${sessionId}` : null);
 
   const [activeTab, setActiveTab] = useState<NavTab>('library');
   const [folders, setFolders] = useState<ConnectedFolder[]>(() => storage.getFolders());
@@ -290,15 +293,21 @@ export default function App() {
     setSessionId(null);
     setAccessToken(null);
     setActivePlayback(null);
-    setNeedsAuth(true);
-    setAuthNotice('Your Google Drive session expired. Please sign in again to keep streaming.');
-  }, []);
+    if (cloudUidRef.current) {
+      setDriveNeedsReconnect(true);
+      showToast('Your Google Drive session expired. Click Reconnect Drive to continue.', 'error');
+    } else {
+      setNeedsAuth(true);
+      setAuthNotice('Your Google Drive session expired. Please sign in again to keep streaming.');
+    }
+  }, [showToast]);
 
   const ensureMediaSession = useCallback(
     async (token: string): Promise<string | null> => {
       try {
         const sid = await createMediaSession(token);
         setSessionId(sid);
+        setDriveNeedsReconnect(false);
         return sid;
       } catch (err) {
         if (err instanceof AuthExpiredError) {
@@ -312,22 +321,71 @@ export default function App() {
     [handleAuthExpired, showToast]
   );
 
+  const handleReconnectDrive = useCallback(async (): Promise<{
+    accessToken: string;
+    sessionId: string | null;
+  } | null> => {
+    setIsLoggingIn(true);
+    try {
+      const result = await googleSignIn();
+      setUser(result.user);
+      setAccessToken(result.accessToken);
+      setNeedsAuth(false);
+      setDriveNeedsReconnect(false);
+      const sid = await ensureMediaSession(result.accessToken);
+      showToast('Google Drive reconnected.', 'success');
+      return { accessToken: result.accessToken, sessionId: sid };
+    } catch {
+      showToast('Could not reconnect Google Drive. Please allow pop-ups and try again.', 'error');
+      return null;
+    } finally {
+      setIsLoggingIn(false);
+    }
+  }, [ensureMediaSession, showToast]);
+
   useEffect(() => {
+    let active = true;
     const unsubscribe = initAuth(
       (signedInUser, token) => {
         setUser(signedInUser);
-        setAccessToken(token);
         setNeedsAuth(false);
-        setIsCheckingAuth(false);
+        if (token) {
+          setAccessToken(token);
+          setDriveNeedsReconnect(false);
+          setIsCheckingAuth(false);
+        } else {
+          void restoreMediaSession()
+            .then((restored) => {
+              if (!active) return;
+              const emailMatches =
+                !restored?.userEmail ||
+                !signedInUser.email ||
+                restored.userEmail.toLowerCase() === signedInUser.email.toLowerCase();
+              if (restored && emailMatches) {
+                setSessionId(restored.sessionId);
+                setDriveNeedsReconnect(false);
+              } else {
+                setDriveNeedsReconnect(true);
+              }
+            })
+            .finally(() => {
+              if (active) setIsCheckingAuth(false);
+            });
+        }
       },
       () => {
         setUser(null);
         setAccessToken(null);
+        setSessionId(null);
+        setDriveNeedsReconnect(false);
         setNeedsAuth(true);
         setIsCheckingAuth(false);
       }
     );
-    return unsubscribe;
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, []);
 
   // Load Watch Together room metadata when joining via ?room=CODE
@@ -487,23 +545,27 @@ export default function App() {
         .then(() => markCloudSynced())
         .catch(handleCloudWriteError);
     }
-    if (!accessToken) {
-      handleAuthExpired();
-      return;
+    let cred = driveCredential;
+    if (!cred) {
+      const reconnected = await handleReconnectDrive();
+      if (!reconnected) return;
+      cred = reconnected.accessToken;
     }
-    await runSync(accessToken, nextFolders, true);
+    await runSync(cred, nextFolders, true);
   };
 
-  const handleSyncNow = () => {
-    if (!accessToken) {
-      handleAuthExpired();
-      return;
-    }
+  const handleSyncNow = async () => {
     if (folders.length === 0) {
       setActiveTab('folders');
       return;
     }
-    void runSync(accessToken, folders);
+    let cred = driveCredential;
+    if (!cred) {
+      const reconnected = await handleReconnectDrive();
+      if (!reconnected) return;
+      cred = reconnected.accessToken;
+    }
+    void runSync(cred, folders);
   };
 
   const libraryItems = useMemo(
@@ -1365,13 +1427,16 @@ export default function App() {
         sid = await ensureMediaSession(accessToken);
       }
       if (!sid) {
-        handleAuthExpired();
+        const reconnected = await handleReconnectDrive();
+        sid = reconnected?.sessionId ?? null;
+      }
+      if (!sid) {
         return;
       }
       setSelectedItemId(null);
       setActivePlayback({ item, file, episode });
     },
-    [accessToken, ensureMediaSession, handleAuthExpired]
+    [accessToken, ensureMediaSession, handleReconnectDrive]
   );
 
   const handleHostWatchTogether = useCallback(
@@ -1381,7 +1446,10 @@ export default function App() {
         sid = await ensureMediaSession(accessToken);
       }
       if (!sid) {
-        handleAuthExpired();
+        const reconnected = await handleReconnectDrive();
+        sid = reconnected?.sessionId ?? null;
+      }
+      if (!sid) {
         return;
       }
       const hostName = user?.displayName || user?.email?.split('@')[0] || 'Host';
@@ -1765,9 +1833,25 @@ export default function App() {
         hasFolders={folders.length > 0}
       />
 
+      {!needsAuth && driveNeedsReconnect && (
+        <div className="bg-[#f2a93b]/15 border-b border-[#f2a93b]/35 px-5 sm:px-8 lg:px-12 py-2.5 flex flex-wrap items-center justify-between gap-3">
+          <p className="text-xs sm:text-sm text-[#f5d59c]">
+            Google Drive session expired — reconnect to stream or sync
+          </p>
+          <button
+            type="button"
+            disabled={isLoggingIn}
+            onClick={() => void handleReconnectDrive()}
+            className="px-3.5 py-1.5 rounded-lg bg-[#f2a93b] hover:bg-[#f5b95b] text-[#050505] text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
+          >
+            {isLoggingIn ? 'Reconnecting…' : 'Reconnect Drive'}
+          </button>
+        </div>
+      )}
+
       {activeTab === 'folders' && (
         <FoldersView
-          accessToken={accessToken}
+          accessToken={driveCredential}
           userEmail={user?.email}
           userName={user?.displayName}
           connectedFolders={folders}

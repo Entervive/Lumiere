@@ -44,7 +44,7 @@ data class PlayerSnapshot(
     val playbackSpeed: Float = 1.0f,
     val playbackMode: PlaybackMode = PlaybackMode.DIRECT,
     val selectedSubtitleId: String? = null,
-    val subtitlesEnabled: Boolean = true,
+    val subtitlesEnabled: Boolean = false,
     val availableTextTracks: List<EmbeddedTextTrack> = emptyList(),
     val hasUnsupportedAudio: Boolean = false,
     val inCreditsOrEnding: Boolean = false,
@@ -145,7 +145,7 @@ class LumairePlaybackEngine(
         mimeType: String? = null,
         subtitleUrl: String? = null,
         subtitle: SubtitleSidecar? = null,
-        subtitlesEnabled: Boolean = true,
+        subtitlesEnabled: Boolean = false,
         startPositionSec: Double = 0.0,
         streamOffsetSec: Double = 0.0,
         playbackMode: PlaybackMode = PlaybackMode.DIRECT,
@@ -154,9 +154,13 @@ class LumairePlaybackEngine(
         streamStartOffsetMs = (streamOffsetSec * 1000.0).toLong().coerceAtLeast(0L)
         autoSkippedKinds.clear()
         val itemBuilder = MediaItem.Builder().setUri(Uri.parse(streamUrl))
+        val isMediaMime = !mimeType.isNullOrBlank() && (
+            mimeType.startsWith("video/", ignoreCase = true) ||
+                mimeType.startsWith("audio/", ignoreCase = true)
+            )
         if (streamUrl.contains(".m3u8", ignoreCase = true)) {
             itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
-        } else if (!mimeType.isNullOrBlank() && playbackMode == PlaybackMode.DIRECT) {
+        } else if (isMediaMime && playbackMode == PlaybackMode.DIRECT) {
             itemBuilder.setMimeType(mimeType)
         } else if (playbackMode != PlaybackMode.DIRECT) {
             itemBuilder.setMimeType(MimeTypes.VIDEO_MP4)
@@ -255,7 +259,9 @@ class LumairePlaybackEngine(
     }
 
     fun seekBy(deltaMs: Long) {
-        val target = (exoPlayer.currentPosition + deltaMs).coerceIn(0L, exoPlayer.duration.coerceAtLeast(0L))
+        val raw = (exoPlayer.currentPosition + deltaMs).coerceAtLeast(0L)
+        val dur = exoPlayer.duration
+        val target = if (dur > 0L) raw.coerceAtMost(dur) else raw
         exoPlayer.seekTo(target)
         pollPosition()
     }

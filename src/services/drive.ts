@@ -35,11 +35,21 @@ const VIDEO_EXT_RE = /\.(mp4|m4v|mov|webm|mkv|avi|ogv|ts|m2ts)$/i;
 const SUBTITLE_EXT_RE = /\.(srt|vtt)$/i;
 
 async function driveFetch<T>(url: string, accessToken: string): Promise<T> {
-  const res = await fetch(url, {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-    },
-  });
+  const isSessionProxy = accessToken.startsWith('session:') && url.startsWith(`${DRIVE_API}/`);
+  const fetchUrl = isSessionProxy
+    ? `/api/drive/api/${encodeURIComponent(accessToken.slice('session:'.length))}/${url.slice(DRIVE_API.length + 1)}`
+    : url;
+
+  const res = await fetch(
+    fetchUrl,
+    isSessionProxy
+      ? { credentials: 'same-origin' }
+      : {
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+          },
+        }
+  );
 
   if (res.status === 401) {
     throw new AuthExpiredError();
@@ -50,6 +60,7 @@ async function driveFetch<T>(url: string, accessToken: string): Promise<T> {
     try {
       const body = await res.json();
       if (body?.error?.message) errMsg = body.error.message;
+      else if (typeof body?.error === 'string') errMsg = body.error;
     } catch {
       // Keep default message
     }
@@ -62,6 +73,7 @@ async function driveFetch<T>(url: string, accessToken: string): Promise<T> {
 export async function createMediaSession(accessToken: string): Promise<string> {
   const res = await fetch('/api/drive/media-session', {
     method: 'POST',
+    credentials: 'same-origin',
     headers: {
       Authorization: `Bearer ${accessToken}`,
     },
@@ -79,11 +91,40 @@ export async function createMediaSession(accessToken: string): Promise<string> {
   return data.sessionId;
 }
 
-export async function revokeMediaSession(sessionId: string | null): Promise<void> {
-  if (!sessionId) return;
+export async function restoreMediaSession(): Promise<{
+  sessionId: string;
+  userEmail?: string;
+  expiresAt: number;
+} | null> {
   try {
-    await fetch(`/api/drive/media-session/${encodeURIComponent(sessionId)}`, {
+    const res = await fetch('/api/drive/media-session/current', {
+      credentials: 'same-origin',
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      sessionId?: string;
+      userEmail?: string;
+      expiresAt?: number;
+    };
+    if (!data.sessionId) return null;
+    return {
+      sessionId: data.sessionId,
+      userEmail: data.userEmail,
+      expiresAt: Number(data.expiresAt || 0),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function revokeMediaSession(sessionId: string | null): Promise<void> {
+  try {
+    const url = sessionId
+      ? `/api/drive/media-session/${encodeURIComponent(sessionId)}`
+      : '/api/drive/media-session';
+    await fetch(url, {
       method: 'DELETE',
+      credentials: 'same-origin',
     });
   } catch {
     // Best-effort cleanup

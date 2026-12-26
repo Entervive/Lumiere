@@ -70,6 +70,7 @@ import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import pl.entervive.lumaire.core.design.LumaireColors
 import pl.entervive.lumaire.core.model.ArtworkMetadata
+import pl.entervive.lumaire.core.model.CloudSyncStatus
 import pl.entervive.lumaire.core.model.LibraryEpisode
 import pl.entervive.lumaire.core.model.LibraryFilters
 import pl.entervive.lumaire.core.model.LibraryItem
@@ -441,20 +442,76 @@ fun TvHomeScreen(
     onOpenDetails: (LibraryItem) -> Unit,
     onQuickPlay: (LibraryItem) -> Unit,
     onResumeEntry: (UpNextEntry) -> Unit,
+    onSync: () -> Unit,
+    onScanAllVideos: () -> Unit,
 ) {
     if (state.items.isEmpty()) {
+        val isLoading = state.isSyncingDrive || state.cloudSyncStatus == CloudSyncStatus.SYNCING
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = if (state.isSyncingDrive) "Syncing your Google Drive library…" else "No videos found yet",
-                    style = MaterialTheme.typography.headlineLarge,
-                    color = LumaireColors.CinemaInk,
-                )
-                Text(
-                    text = "Select folders in Lumaire on your phone or web to sync them automatically here.",
-                    color = LumaireColors.CinemaMuted,
-                    fontSize = 15.sp,
-                )
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.padding(horizontal = 64.dp),
+            ) {
+                if (isLoading) {
+                    CircularProgressIndicator(
+                        color = LumaireColors.CinemaAmber,
+                        modifier = Modifier.size(44.dp),
+                    )
+                    Text(
+                        text = "Syncing your Google Drive library…",
+                        style = MaterialTheme.typography.headlineLarge,
+                        color = LumaireColors.CinemaInk,
+                        textAlign = TextAlign.Center,
+                    )
+                    if (state.syncProgressText.isNotBlank()) {
+                        Text(
+                            text = if (state.syncFoundCount > 0) {
+                                "${state.syncProgressText} (${state.syncFoundCount} found)"
+                            } else {
+                                state.syncProgressText
+                            },
+                            color = LumaireColors.CinemaMuted,
+                            fontSize = 15.sp,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                } else {
+                    Text(
+                        text = "No videos found yet",
+                        style = MaterialTheme.typography.headlineLarge,
+                        color = LumaireColors.CinemaInk,
+                        textAlign = TextAlign.Center,
+                    )
+                    Text(
+                        text = "Scan all videos in Google Drive or select folders on your phone or web app.",
+                        color = LumaireColors.CinemaMuted,
+                        fontSize = 15.sp,
+                        textAlign = TextAlign.Center,
+                    )
+                    val detailMsg = state.cloudSyncError?.takeIf { it.isNotBlank() }
+                        ?: state.statusMessage?.takeIf { it.isNotBlank() }
+                    if (detailMsg != null) {
+                        Text(
+                            text = detailMsg,
+                            color = if (state.cloudSyncError != null) LumaireColors.Danger else LumaireColors.CinemaAmber,
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        TvActionButton(
+                            label = "Scan All Drive Videos",
+                            primary = true,
+                            onClick = onScanAllVideos,
+                        )
+                        TvActionButton(
+                            label = "Re-sync",
+                            onClick = onSync,
+                        )
+                    }
+                }
             }
         }
         return

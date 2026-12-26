@@ -38,6 +38,7 @@ data class ActiveTvPlayback(
     val episode: LibraryEpisode? = null,
     val streamUrl: String = "",
     val subtitleUrl: String? = null,
+    val subtitlesEnabled: Boolean = false,
     val mode: PlaybackMode = PlaybackMode.DIRECT,
     val segments: MediaSegments? = null,
 )
@@ -152,7 +153,10 @@ class TvViewModel(application: Application) : AndroidViewModel(application) {
                             ),
                         )
                         _pairingState.value = TvPairingUiState(statusText = "Connected! Loading your library…")
-                        repository.hydrateAfterSignIn(autoSyncDrive = true)
+                        if (poll.connectedFolders.isNotEmpty()) {
+                            repository.seedFoldersIfEmpty(poll.connectedFolders)
+                        }
+                        repository.hydrateAfterSignIn(autoSyncDrive = true, fallbackToAllVideos = true)
                         return
                     }
                 }
@@ -184,7 +188,28 @@ class TvViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun syncNow() {
-        viewModelScope.launch { repository.syncDrive() }
+        viewModelScope.launch {
+            if (repository.state.value.folders.isEmpty()) {
+                repository.hydrateAfterSignIn(autoSyncDrive = true, fallbackToAllVideos = true)
+            } else {
+                repository.syncDrive()
+            }
+        }
+    }
+
+    fun scanAllDriveVideos() {
+        viewModelScope.launch {
+            repository.syncDrive(
+                listOf(
+                    pl.entervive.lumaire.core.model.ConnectedFolder(
+                        id = "all-videos",
+                        name = "All Drive Videos",
+                        isAllVideos = true,
+                        selectedAt = java.time.Instant.now().toString(),
+                    ),
+                ),
+            )
+        }
     }
 
     fun syncCloudNow() {
@@ -223,16 +248,7 @@ class TvViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             } ?: return@launch
 
-            val effectiveMode = if (mode == PlaybackMode.DIRECT && file.name.endsWith(".mkv", ignoreCase = true)) {
-                val probe = repository.api.probeMedia(sessionId, file.id)
-                when (probe?.recommendedMode) {
-                    "transcode" -> PlaybackMode.TRANSCODE
-                    "audio-remux" -> PlaybackMode.AUDIO_REMUX
-                    else -> PlaybackMode.DIRECT
-                }
-            } else {
-                mode
-            }
+            val effectiveMode = mode
 
             val prog = repository.state.value.progressMap[file.id]
             val startSec = if (prog != null && !prog.completed && prog.positionSec > 10.0) prog.positionSec else 0.0
@@ -256,6 +272,7 @@ class TvViewModel(application: Application) : AndroidViewModel(application) {
                 episode = episode,
                 streamUrl = repository.api.streamUrl(sessionId, file.id, effectiveMode, if (effectiveMode != PlaybackMode.DIRECT) startSec else 0.0),
                 subtitleUrl = sub?.let { repository.api.subtitleUrl(sessionId, it.id) },
+                subtitlesEnabled = sub != null,
                 mode = effectiveMode,
                 segments = segments,
             )
@@ -265,11 +282,11 @@ class TvViewModel(application: Application) : AndroidViewModel(application) {
     fun switchMode(playback: ActiveTvPlayback, mode: PlaybackMode, currentPosSec: Double) {
         viewModelScope.launch {
             val sessionId = repository.sessions.current?.mediaSessionId ?: return@launch
-            val sub = if (repository.state.value.settings.rememberSubtitles) playback.file.subtitles.firstOrNull() else null
             _activePlayback.value = playback.copy(
                 mode = mode,
                 streamUrl = repository.api.streamUrl(sessionId, playback.file.id, mode, if (mode != PlaybackMode.DIRECT) currentPosSec else 0.0),
-                subtitleUrl = sub?.let { repository.api.subtitleUrl(sessionId, it.id) },
+                subtitleUrl = playback.subtitleUrl,
+                subtitlesEnabled = playback.subtitlesEnabled,
             )
         }
     }

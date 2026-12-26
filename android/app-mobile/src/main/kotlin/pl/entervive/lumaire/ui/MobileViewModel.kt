@@ -41,7 +41,7 @@ data class ActiveMobilePlayback(
     val streamUrl: String = "",
     val subtitleUrl: String? = null,
     val selectedSubtitle: SubtitleSidecar? = null,
-    val subtitlesEnabled: Boolean = true,
+    val subtitlesEnabled: Boolean = false,
     val startPositionSec: Double = 0.0,
     val mode: PlaybackMode = PlaybackMode.DIRECT,
     val segments: MediaSegments? = null,
@@ -209,6 +209,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                     firebaseIdToken = session.firebaseIdToken,
                     driveAccessToken = session.driveAccessToken,
                     displayName = session.user.displayName,
+                    connectedFolders = repository.state.value.folders,
                 )
                 _tvApprovedDevice.value = deviceName
                 repository.postMessage("Connected $deviceName")
@@ -388,21 +389,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                 return@launch
             } ?: return@launch
 
-            val safeAudioCodecs = setOf("aac", "mp3", "opus", "vorbis", "flac")
-            val effectiveMode = if (mode == PlaybackMode.DIRECT && file.name.endsWith(".mkv", ignoreCase = true)) {
-                val probe = repository.api.probeMedia(sessionId, file.id)
-                when {
-                    probe == null -> PlaybackMode.AUDIO_REMUX
-                    probe.needsVideoTranscode -> PlaybackMode.TRANSCODE
-                    probe.needsAudioTranscode -> PlaybackMode.AUDIO_REMUX
-                    probe.audioCodec.isNotBlank() && probe.audioCodec.lowercase() !in safeAudioCodecs -> PlaybackMode.AUDIO_REMUX
-                    probe.recommendedMode == "transcode" -> PlaybackMode.TRANSCODE
-                    probe.recommendedMode == "audio-remux" -> PlaybackMode.AUDIO_REMUX
-                    else -> PlaybackMode.DIRECT
-                }
-            } else {
-                mode
-            }
+            val effectiveMode = mode
 
             val progress = repository.state.value.progressMap[file.id]
             val startSec = if (progress != null && !progress.completed && progress.positionSec > 10.0) {
@@ -440,7 +427,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                 streamUrl = streamUrl,
                 subtitleUrl = subUrl,
                 selectedSubtitle = sub,
-                subtitlesEnabled = repository.state.value.settings.rememberSubtitles,
+                subtitlesEnabled = sub != null,
                 startPositionSec = startSec,
                 mode = effectiveMode,
                 segments = segments,
@@ -473,6 +460,14 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         currentPosSec: Double,
     ) {
         val current = _activePlayback.value ?: return
+        if (!subtitlesEnabled && vttUrl == null && subtitle == null) {
+            _activePlayback.value = current.copy(
+                subtitleUrl = null,
+                selectedSubtitle = null,
+                subtitlesEnabled = false,
+            )
+            return
+        }
         _activePlayback.value = current.copy(
             subtitleUrl = vttUrl,
             selectedSubtitle = subtitle,

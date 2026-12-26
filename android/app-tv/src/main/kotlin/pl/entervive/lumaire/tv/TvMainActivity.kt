@@ -112,6 +112,8 @@ class TvMainActivity : ComponentActivity() {
                                             onOpenDetails = { viewModel.openDetails(it.id) },
                                             onQuickPlay = { viewModel.quickPlay(it) },
                                             onResumeEntry = { entry -> viewModel.startPlayback(entry.item, entry.file, entry.episode) },
+                                            onSync = { viewModel.syncNow() },
+                                            onScanAllVideos = { viewModel.scanAllDriveVideos() },
                                         )
                                         TvTab.MOVIES -> TvGridScreen(
                                             title = "Movies",
