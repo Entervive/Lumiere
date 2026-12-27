@@ -95,6 +95,7 @@ export async function restoreMediaSession(): Promise<{
   sessionId: string;
   userEmail?: string;
   expiresAt: number;
+  persistent?: boolean;
 } | null> {
   try {
     const res = await fetch('/api/drive/media-session/current', {
@@ -105,16 +106,101 @@ export async function restoreMediaSession(): Promise<{
       sessionId?: string;
       userEmail?: string;
       expiresAt?: number;
+      persistent?: boolean;
     };
     if (!data.sessionId) return null;
     return {
       sessionId: data.sessionId,
       userEmail: data.userEmail,
       expiresAt: Number(data.expiresAt || 0),
+      persistent: Boolean(data.persistent),
     };
   } catch {
     return null;
   }
+}
+
+export async function getGoogleOfflineOAuthStatus(): Promise<boolean> {
+  try {
+    const res = await fetch('/api/auth/google/status', {
+      credentials: 'same-origin',
+    });
+    if (!res.ok) return false;
+    const data = (await res.json()) as { offlineOAuthEnabled?: boolean };
+    return Boolean(data.offlineOAuthEnabled);
+  } catch {
+    return false;
+  }
+}
+
+export function connectDriveOfflinePopup(
+  emailHint?: string
+): Promise<{ sessionId: string; userEmail?: string; expiresAt: number }> {
+  return new Promise((resolve, reject) => {
+    const url = new URL('/api/auth/google/start', window.location.origin);
+    url.searchParams.set('mode', 'popup');
+    if (emailHint) url.searchParams.set('email', emailHint);
+
+    const width = 520;
+    const height = 640;
+    const left = Math.max(0, window.screenX + (window.outerWidth - width) / 2);
+    const top = Math.max(0, window.screenY + (window.outerHeight - height) / 2);
+    const popup = window.open(
+      url.toString(),
+      'lumaire-drive-oauth',
+      `width=${width},height=${height},left=${Math.round(left)},top=${Math.round(top)},resizable=yes,scrollbars=yes`
+    );
+
+    if (!popup) {
+      reject(new Error('Popup blocked. Please allow pop-ups and try again.'));
+      return;
+    }
+
+    let settled = false;
+    const cleanup = () => {
+      window.removeEventListener('message', onMessage);
+      window.clearInterval(closeTimer);
+    };
+
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data as {
+        type?: string;
+        ok?: boolean;
+        sessionId?: string;
+        userEmail?: string;
+        expiresAt?: number;
+        error?: string;
+      } | null;
+      if (!data || data.type !== 'lumaire:drive-oauth') return;
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try {
+        popup.close();
+      } catch {
+        // ignore
+      }
+      if (data.ok && data.sessionId) {
+        resolve({
+          sessionId: data.sessionId,
+          userEmail: data.userEmail,
+          expiresAt: Number(data.expiresAt || 0),
+        });
+      } else {
+        reject(new Error(data.error || 'Could not connect Google Drive.'));
+      }
+    };
+
+    window.addEventListener('message', onMessage);
+    const closeTimer = window.setInterval(() => {
+      if (popup.closed && !settled) {
+        settled = true;
+        cleanup();
+        reject(new Error('Google Drive authorization window was closed.'));
+      }
+    }, 400);
+  });
 }
 
 export async function revokeMediaSession(sessionId: string | null): Promise<void> {

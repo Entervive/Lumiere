@@ -40,7 +40,9 @@ import {
 import { lookupArtworkMetadata } from './services/metadata';
 import {
   AuthExpiredError,
+  connectDriveOfflinePopup,
   createMediaSession,
+  getGoogleOfflineOAuthStatus,
   restoreMediaSession,
   revokeMediaSession,
   syncDriveLibrary,
@@ -141,6 +143,8 @@ export default function App() {
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [driveNeedsReconnect, setDriveNeedsReconnect] = useState(false);
+  const [offlineOAuthEnabled, setOfflineOAuthEnabled] = useState(false);
+  const [isPersistentSession, setIsPersistentSession] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const driveCredential = accessToken || (sessionId ? `session:${sessionId}` : null);
@@ -327,24 +331,43 @@ export default function App() {
   } | null> => {
     setIsLoggingIn(true);
     try {
+      if (offlineOAuthEnabled) {
+        const connected = await connectDriveOfflinePopup(user?.email || undefined);
+        setSessionId(connected.sessionId);
+        setDriveNeedsReconnect(false);
+        setIsPersistentSession(true);
+        showToast('Google Drive connected (30-day persistent session).', 'success');
+        return {
+          accessToken: `session:${connected.sessionId}`,
+          sessionId: connected.sessionId,
+        };
+      }
       const result = await googleSignIn();
       setUser(result.user);
       setAccessToken(result.accessToken);
       setNeedsAuth(false);
       setDriveNeedsReconnect(false);
+      setIsPersistentSession(false);
       const sid = await ensureMediaSession(result.accessToken);
       showToast('Google Drive reconnected.', 'success');
       return { accessToken: result.accessToken, sessionId: sid };
-    } catch {
-      showToast('Could not reconnect Google Drive. Please allow pop-ups and try again.', 'error');
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Could not reconnect Google Drive. Please allow pop-ups and try again.';
+      showToast(msg, 'error');
       return null;
     } finally {
       setIsLoggingIn(false);
     }
-  }, [ensureMediaSession, showToast]);
+  }, [ensureMediaSession, offlineOAuthEnabled, showToast, user?.email]);
 
   useEffect(() => {
     let active = true;
+    void getGoogleOfflineOAuthStatus().then((enabled) => {
+      if (active) setOfflineOAuthEnabled(enabled);
+    });
     const unsubscribe = initAuth(
       (signedInUser, token) => {
         setUser(signedInUser);
@@ -363,8 +386,10 @@ export default function App() {
                 restored.userEmail.toLowerCase() === signedInUser.email.toLowerCase();
               if (restored && emailMatches) {
                 setSessionId(restored.sessionId);
+                setIsPersistentSession(Boolean(restored.persistent));
                 setDriveNeedsReconnect(false);
               } else {
+                setIsPersistentSession(false);
                 setDriveNeedsReconnect(true);
               }
             })
@@ -377,6 +402,7 @@ export default function App() {
         setUser(null);
         setAccessToken(null);
         setSessionId(null);
+        setIsPersistentSession(false);
         setDriveNeedsReconnect(false);
         setNeedsAuth(true);
         setIsCheckingAuth(false);

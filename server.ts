@@ -12,6 +12,16 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { registerSyncApiRoutes } from './serverSyncApi.ts';
 import { registerTvAuthRoutes } from './serverTvAuth.ts';
 import {
+  REFRESH_TOKEN_COOKIE,
+  clearRefreshTokenCookie,
+  decryptRefreshCookie,
+  isGoogleOfflineOAuthConfigured,
+  refreshGoogleAccessToken,
+  registerGoogleOAuthRoutes,
+  revokeGoogleToken,
+  setRefreshTokenCookie,
+} from './serverGoogleOAuth.ts';
+import {
   buildRobotsTxt,
   buildSitemapXml,
   injectRouteSeoHtml,
@@ -28,7 +38,7 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 
 const DRIVE_FILE_ID_RE = /^[a-zA-Z0-9_-]{5,120}$/;
 const ROOM_ID_RE = /^[A-Z0-9]{6}$/;
-const SESSION_TTL_MS = 3 * 60 * 60 * 1000; // 3 hours
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const ROOM_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const EMPTY_ROOM_GRACE_MS = 15 * 60 * 1000; // 15 minutes
 const THUMB_META_TTL_MS = 15 * 60 * 1000; // 15 minutes
@@ -45,6 +55,9 @@ const MEMBER_COLORS = ['#f2a93b', '#60a5fa', '#34d399', '#f472b6', '#c084fc', '#
 
 interface MediaSession {
   accessToken: string;
+  refreshToken?: string;
+  accessTokenExpiresAt?: number;
+  refreshPromise?: Promise<boolean>;
   userEmail?: string;
   createdAt: number;
   expiresAt: number;
@@ -248,6 +261,52 @@ function getValidSession(sessionId?: string): MediaSession | null {
   if (session.expiresAt <= Date.now()) {
     sessions.delete(sessionId);
     return null;
+  }
+  return session;
+}
+
+async function ensureFreshSessionToken(session: MediaSession, force = false): Promise<boolean> {
+  if (!session.refreshToken || !isGoogleOfflineOAuthConfigured()) return false;
+  if (
+    !force &&
+    session.accessTokenExpiresAt &&
+    Date.now() < session.accessTokenExpiresAt - 120_000
+  ) {
+    return true;
+  }
+  if (session.refreshPromise) {
+    return session.refreshPromise;
+  }
+
+  session.refreshPromise = (async () => {
+    try {
+      const refreshed = await refreshGoogleAccessToken(session.refreshToken!);
+      if (!refreshed) return false;
+      const now = Date.now();
+      session.accessToken = refreshed.accessToken;
+      session.accessTokenExpiresAt = now + refreshed.expiresInSec * 1000;
+      session.expiresAt = now + SESSION_TTL_MS;
+      session.lastVerifiedAt = now;
+      if (refreshed.refreshToken) {
+        session.refreshToken = refreshed.refreshToken;
+      }
+      return true;
+    } finally {
+      session.refreshPromise = undefined;
+    }
+  })();
+
+  return session.refreshPromise;
+}
+
+async function getFreshSession(sessionId?: string): Promise<MediaSession | null> {
+  const session = getValidSession(sessionId);
+  if (!session) return null;
+  if (
+    session.refreshToken &&
+    (!session.accessTokenExpiresAt || Date.now() >= session.accessTokenExpiresAt - 120_000)
+  ) {
+    await ensureFreshSessionToken(session);
   }
   return session;
 }
@@ -882,48 +941,115 @@ async function startServer() {
     }
   });
 
-  // Restore opaque server-memory media session from HttpOnly cookie on page reload
+  // Restore opaque server-memory media session from HttpOnly cookie (or encrypted 30-day refresh cookie)
   app.get('/api/drive/media-session/current', async (req: Request, res: Response) => {
+    const isSecure = isSecureRequest(req);
     const sid = getCookie(req, MEDIA_SESSION_COOKIE);
     const session = sid ? getValidSession(sid) : null;
-    if (!sid || !session) {
-      if (sid) clearMediaSessionCookie(req, res);
-      res.status(401).json({ error: 'No active media session.' });
+
+    if (sid && session) {
+      const now = Date.now();
+      if (
+        session.refreshToken &&
+        (!session.accessTokenExpiresAt || now >= session.accessTokenExpiresAt - 120_000)
+      ) {
+        await ensureFreshSessionToken(session);
+      }
+
+      if (!session.lastVerifiedAt || now - session.lastVerifiedAt > 5 * 60 * 1000) {
+        try {
+          const verifyRes = await fetch(
+            'https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)',
+            {
+              headers: { Authorization: `Bearer ${session.accessToken}` },
+              signal: AbortSignal.timeout(5000),
+            }
+          );
+          if (verifyRes.status === 401 && session.refreshToken) {
+            const refreshed = await ensureFreshSessionToken(session, true);
+            if (!refreshed) {
+              sessions.delete(sid);
+              clearMediaSessionCookie(req, res);
+              clearRefreshTokenCookie(req, res, isSecure);
+              res.status(401).json({ error: 'Google Drive session expired.' });
+              return;
+            }
+          } else if (!verifyRes.ok) {
+            sessions.delete(sid);
+            clearMediaSessionCookie(req, res);
+            res.status(401).json({ error: 'Google Drive session expired.' });
+            return;
+          } else {
+            session.lastVerifiedAt = now;
+          }
+        } catch {
+          // Keep session if Google check transiently fails
+        }
+      }
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        sessionId: sid,
+        userEmail: session.userEmail,
+        expiresAt: session.expiresAt,
+        persistent: Boolean(session.refreshToken),
+      });
       return;
     }
 
-    const now = Date.now();
-    if (!session.lastVerifiedAt || now - session.lastVerifiedAt > 5 * 60 * 1000) {
-      try {
-        const verifyRes = await fetch(
-          'https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)',
-          {
-            headers: { Authorization: `Bearer ${session.accessToken}` },
-            signal: AbortSignal.timeout(5000),
-          }
-        );
-        if (!verifyRes.ok) {
-          sessions.delete(sid);
-          clearMediaSessionCookie(req, res);
-          res.status(401).json({ error: 'Google Drive session expired.' });
-          return;
+    // Attempt transparent recovery from encrypted HttpOnly refresh-token cookie (e.g. after server restart)
+    const rtRaw = getCookie(req, REFRESH_TOKEN_COOKIE);
+    const rtPayload = decryptRefreshCookie(rtRaw);
+    if (rtPayload && isGoogleOfflineOAuthConfigured()) {
+      const refreshed = await refreshGoogleAccessToken(rtPayload.rt);
+      if (refreshed) {
+        if (sessions.size >= MAX_SESSIONS) {
+          const oldestKey = sessions.keys().next().value;
+          if (oldestKey) sessions.delete(oldestKey);
         }
-        session.lastVerifiedAt = now;
-      } catch {
-        // Keep session if Google check transiently fails
+        const now = Date.now();
+        const newSid = crypto.randomUUID();
+        const activeRt = refreshed.refreshToken || rtPayload.rt;
+        const expiresAt = now + SESSION_TTL_MS;
+        sessions.set(newSid, {
+          accessToken: refreshed.accessToken,
+          refreshToken: activeRt,
+          accessTokenExpiresAt: now + refreshed.expiresInSec * 1000,
+          userEmail: rtPayload.email,
+          createdAt: now,
+          expiresAt,
+          lastVerifiedAt: now,
+          thumbCache: new Map(),
+        });
+        setMediaSessionCookie(req, res, newSid);
+        setRefreshTokenCookie(
+          req,
+          res,
+          { rt: activeRt, email: rtPayload.email, iat: now },
+          isSecure
+        );
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          sessionId: newSid,
+          userEmail: rtPayload.email,
+          expiresAt,
+          persistent: true,
+        });
+        return;
       }
+      clearRefreshTokenCookie(req, res, isSecure);
     }
 
-    res.setHeader('Cache-Control', 'no-store');
-    res.json({
-      sessionId: sid,
-      userEmail: session.userEmail,
-      expiresAt: session.expiresAt,
-    });
+    if (sid) clearMediaSessionCookie(req, res);
+    res.status(401).json({ error: 'No active media session.' });
   });
 
   const revokeSessionById = (sessionId: string) => {
+    const existing = sessions.get(sessionId);
     sessions.delete(sessionId);
+    if (existing?.refreshToken) {
+      void revokeGoogleToken(existing.refreshToken);
+    }
     for (const [roomId, room] of rooms.entries()) {
       if (room.hostSessionId === sessionId) {
         closeRoom(roomId, 'The host signed out.');
@@ -938,26 +1064,40 @@ async function startServer() {
 
   // Revoke session from cookie (when client has no sessionId in memory)
   app.delete('/api/drive/media-session', (req: Request, res: Response) => {
+    const isSecure = isSecureRequest(req);
     const sid = getCookie(req, MEDIA_SESSION_COOKIE);
+    const hadSessionRt = Boolean(sid && sessions.get(sid)?.refreshToken);
     if (sid && sessions.has(sid)) revokeSessionById(sid);
+    if (!hadSessionRt) {
+      const rtPayload = decryptRefreshCookie(getCookie(req, REFRESH_TOKEN_COOKIE));
+      if (rtPayload?.rt) void revokeGoogleToken(rtPayload.rt);
+    }
     clearMediaSessionCookie(req, res);
+    clearRefreshTokenCookie(req, res, isSecure);
     res.status(204).end();
   });
 
   // Revoke session and close any Watch Together rooms hosted by this session
   app.delete('/api/drive/media-session/:sessionId', (req: Request, res: Response) => {
+    const isSecure = isSecureRequest(req);
     const { sessionId } = req.params;
+    const hadSessionRt = Boolean(sessionId && sessions.get(sessionId)?.refreshToken);
     if (sessionId && sessions.has(sessionId)) {
       revokeSessionById(sessionId);
     }
+    if (!hadSessionRt) {
+      const rtPayload = decryptRefreshCookie(getCookie(req, REFRESH_TOKEN_COOKIE));
+      if (rtPayload?.rt) void revokeGoogleToken(rtPayload.rt);
+    }
     clearMediaSessionCookie(req, res);
+    clearRefreshTokenCookie(req, res, isSecure);
     res.status(204).end();
   });
 
   // Read-only Google Drive v3 JSON proxy using opaque server-side session
   app.get('/api/drive/api/:sessionId/*', async (req: Request, res: Response) => {
     const { sessionId } = req.params;
-    const session = getValidSession(sessionId);
+    const session = await getFreshSession(sessionId);
     if (!session) {
       res.status(401).json({ error: 'Media session expired. Please reconnect Google Drive.' });
       return;
@@ -1000,7 +1140,7 @@ async function startServer() {
   // Direct HTTP 206 Byte-Range streaming proxy
   app.get('/api/drive/stream/:sessionId/:fileId', async (req: Request, res: Response) => {
     const { sessionId, fileId } = req.params;
-    const session = getValidSession(sessionId);
+    const session = await getFreshSession(sessionId);
     if (!session) {
       res.status(401).json({ error: 'Media session expired. Please reconnect Google Drive.' });
       return;
@@ -1017,7 +1157,7 @@ async function startServer() {
   // Probe codec/container details via ffprobe
   app.get('/api/drive/probe/:sessionId/:fileId', async (req: Request, res: Response) => {
     const { sessionId, fileId } = req.params;
-    const session = getValidSession(sessionId);
+    const session = await getFreshSession(sessionId);
     if (!session) {
       res.status(401).json({ error: 'Media session expired.' });
       return;
@@ -1036,9 +1176,9 @@ async function startServer() {
   });
 
   // Live fMP4 compatibility transcoding / audio remux
-  app.get('/api/drive/transcode/:sessionId/:fileId', (req: Request, res: Response) => {
+  app.get('/api/drive/transcode/:sessionId/:fileId', async (req: Request, res: Response) => {
     const { sessionId, fileId } = req.params;
-    const session = getValidSession(sessionId);
+    const session = await getFreshSession(sessionId);
     if (!session) {
       res.status(401).json({ error: 'Media session expired.' });
       return;
@@ -1054,7 +1194,7 @@ async function startServer() {
   // Subtitle proxy with SRT -> WebVTT conversion
   app.get('/api/drive/subtitle/:sessionId/:fileId', async (req: Request, res: Response) => {
     const { sessionId, fileId } = req.params;
-    const session = getValidSession(sessionId);
+    const session = await getFreshSession(sessionId);
     if (!session) {
       res.status(401).json({ error: 'Media session expired.' });
       return;
@@ -1427,7 +1567,7 @@ async function startServer() {
 
   app.get('/api/drive/thumb/:sessionId/:fileId', async (req: Request, res: Response) => {
     const { sessionId, fileId } = req.params;
-    const session = getValidSession(sessionId);
+    const session = await getFreshSession(sessionId);
     if (!session || !DRIVE_FILE_ID_RE.test(fileId)) {
       res.status(session ? 400 : 401).end();
       return;
@@ -2365,7 +2505,7 @@ async function startServer() {
       res.status(404).json({ error: 'Room stream is no longer available.' });
       return;
     }
-    const session = getValidSession(room.hostSessionId);
+    const session = await getFreshSession(room.hostSessionId);
     if (!session) {
       closeRoom(roomId, 'The host’s Google Drive session expired.');
       res.status(401).json({ error: 'Host session expired.' });
@@ -2390,7 +2530,7 @@ async function startServer() {
       res.status(404).json({ error: 'Room stream unavailable.' });
       return;
     }
-    const session = getValidSession(room.hostSessionId);
+    const session = await getFreshSession(room.hostSessionId);
     if (!session) {
       res.status(401).json({ error: 'Host session expired.' });
       return;
@@ -2410,7 +2550,7 @@ async function startServer() {
       res.status(404).end();
       return;
     }
-    const session = getValidSession(room.hostSessionId);
+    const session = await getFreshSession(room.hostSessionId);
     if (!session) {
       res.status(401).end();
       return;
@@ -2431,7 +2571,7 @@ async function startServer() {
       res.status(404).end();
       return;
     }
-    const session = getValidSession(room.hostSessionId);
+    const session = await getFreshSession(room.hostSessionId);
     if (!session) {
       res.status(401).end();
       return;
@@ -2837,6 +2977,33 @@ async function startServer() {
 
   // Cross-platform cloud sync REST API (/api/sync/v1/*)
   registerSyncApiRoutes(app, __dirname);
+
+  // Server-side Google OAuth2 offline refresh-token flow (/api/auth/google/*)
+  registerGoogleOAuthRoutes(app, {
+    isSecureRequest,
+    getCookie,
+    setMediaSessionCookie,
+    createSessionFromOAuth: ({ accessToken, refreshToken, accessTokenExpiresAt, userEmail }) => {
+      if (sessions.size >= MAX_SESSIONS) {
+        const oldestKey = sessions.keys().next().value;
+        if (oldestKey) sessions.delete(oldestKey);
+      }
+      const sessionId = crypto.randomUUID();
+      const now = Date.now();
+      const expiresAt = now + SESSION_TTL_MS;
+      sessions.set(sessionId, {
+        accessToken,
+        refreshToken,
+        accessTokenExpiresAt,
+        userEmail,
+        createdAt: now,
+        expiresAt,
+        lastVerifiedAt: now,
+        thumbCache: new Map(),
+      });
+      return { sessionId, expiresAt };
+    },
+  });
 
   // Ephemeral in-memory TV phone-to-TV sign-in pairing API (/api/tv-auth/*)
   registerTvAuthRoutes(app, {
