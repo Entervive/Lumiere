@@ -1834,18 +1834,20 @@ export default function App() {
       />
 
       {!needsAuth && driveNeedsReconnect && (
-        <div className="bg-[#f2a93b]/15 border-b border-[#f2a93b]/35 px-5 sm:px-8 lg:px-12 py-2.5 flex flex-wrap items-center justify-between gap-3">
-          <p className="text-xs sm:text-sm text-[#f5d59c]">
-            Google Drive session expired — reconnect to stream or sync
-          </p>
-          <button
-            type="button"
-            disabled={isLoggingIn}
-            onClick={() => void handleReconnectDrive()}
-            className="px-3.5 py-1.5 rounded-lg bg-[#f2a93b] hover:bg-[#f5b95b] text-[#050505] text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
-          >
-            {isLoggingIn ? 'Reconnecting…' : 'Reconnect Drive'}
-          </button>
+        <div className="fixed top-16 inset-x-0 z-30 bg-[#1a1308]/95 backdrop-blur-md border-b border-[#f2a93b]/35 shadow-lg">
+          <div className="max-w-[1440px] mx-auto px-5 sm:px-8 lg:px-12 py-2.5 flex flex-wrap items-center justify-between gap-3">
+            <p className="text-xs sm:text-sm text-[#f5d59c]">
+              Google Drive session expired — reconnect to stream or sync
+            </p>
+            <button
+              type="button"
+              disabled={isLoggingIn}
+              onClick={() => void handleReconnectDrive()}
+              className="px-3.5 py-1.5 rounded-lg bg-[#f2a93b] hover:bg-[#f5b95b] text-[#050505] text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
+            >
+              {isLoggingIn ? 'Reconnecting…' : 'Reconnect Drive'}
+            </button>
+          </div>
         </div>
       )}
 
