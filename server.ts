@@ -474,14 +474,69 @@ const PROBE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_PROBE_CACHE = 500;
 const probeCache = new Map<string, { info: ProbeInfo; cachedAt: number }>();
 
+let internalBaseUrlPromise: Promise<string> | null = null;
+
+function getInternalBaseUrl(): Promise<string> {
+  if (internalBaseUrlPromise) return internalBaseUrlPromise;
+
+  internalBaseUrlPromise = new Promise<string>((resolve, reject) => {
+    const internalApp = express();
+    internalApp.disable('x-powered-by');
+    internalApp.get('/api/drive/internal/:nonce', async (req: Request, res: Response) => {
+      if (!isLoopback(req.socket.remoteAddress)) {
+        res.status(403).end();
+        return;
+      }
+      const { nonce } = req.params;
+      const grant = internalGrants.get(nonce);
+      if (!grant || grant.expiresAt <= Date.now()) {
+        internalGrants.delete(nonce);
+        res.status(404).end();
+        return;
+      }
+      await proxyDriveDirectStream(req, res, grant.accessToken, grant.fileId);
+    });
+
+    const internalServer = http.createServer(internalApp);
+    // Phusion Passenger replaces http.Server.prototype.listen and stashes the real one as originalListen.
+    // Call originalListen directly so our loopback server always binds to TCP 127.0.0.1 for ffmpeg/ffprobe.
+    const listenFn = ((
+      internalServer as http.Server & { originalListen?: (...args: unknown[]) => http.Server }
+    ).originalListen ?? internalServer.listen) as (
+      port: number,
+      host: string,
+      cb: () => void
+    ) => http.Server;
+
+    internalServer.once('error', (err) => {
+      internalBaseUrlPromise = null;
+      reject(err);
+    });
+
+    listenFn.call(internalServer, 0, '127.0.0.1', () => {
+      const addr = internalServer.address();
+      if (!addr || typeof addr === 'string') {
+        internalBaseUrlPromise = null;
+        reject(new Error('Failed to bind internal loopback server.'));
+        return;
+      }
+      internalServer.unref();
+      resolve(`http://127.0.0.1:${addr.port}`);
+    });
+  });
+
+  return internalBaseUrlPromise;
+}
+
 async function runFfprobe(accessToken: string, fileId: string): Promise<ProbeInfo> {
   const cached = probeCache.get(fileId);
   if (cached && Date.now() - cached.cachedAt < PROBE_CACHE_TTL_MS) {
     return cached.info;
   }
 
+  const internalBaseUrl = await getInternalBaseUrl();
   const nonce = createInternalGrant(accessToken, fileId);
-  const inputUrl = `http://127.0.0.1:${PORT}/api/drive/internal/${nonce}`;
+  const inputUrl = `${internalBaseUrl}/api/drive/internal/${nonce}`;
 
   return new Promise<ProbeInfo>((resolve, reject) => {
     const proc = spawn(
@@ -598,7 +653,7 @@ async function runFfprobe(accessToken: string, fileId: string): Promise<ProbeInf
   });
 }
 
-function streamFfmpegTranscode(
+async function streamFfmpegTranscode(
   req: Request,
   res: Response,
   accessToken: string,
@@ -612,8 +667,17 @@ function streamFfmpegTranscode(
       ? Math.min(86400, parsedStart)
       : 0;
 
+  let internalBaseUrl: string;
+  try {
+    internalBaseUrl = await getInternalBaseUrl();
+  } catch (err) {
+    console.error('Internal loopback server error:', err);
+    if (!res.headersSent) res.status(500).json({ error: 'Compatibility streaming unavailable.' });
+    return;
+  }
+
   const nonce = createInternalGrant(accessToken, fileId);
-  const inputUrl = `http://127.0.0.1:${PORT}/api/drive/internal/${nonce}`;
+  const inputUrl = `${internalBaseUrl}/api/drive/internal/${nonce}`;
 
   const args: string[] = [
     '-hide_banner',
@@ -686,16 +750,15 @@ function streamFfmpegTranscode(
     'pipe:1'
   );
 
-  res.status(200);
-  res.setHeader('Content-Type', 'video/mp4');
-  res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('X-Lumaire-Mode', mode);
-
   const proc: ChildProcess = spawn('ffmpeg', args, {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
+  let headersSent = false;
+  let clientClosed = false;
+
   const cleanup = () => {
+    clientClosed = true;
     internalGrants.delete(nonce);
     if (!proc.killed) {
       try {
@@ -707,7 +770,23 @@ function streamFfmpegTranscode(
   };
 
   req.on('close', cleanup);
-  proc.stdout?.pipe(res);
+
+  proc.stdout?.on('data', (chunk: Buffer) => {
+    if (clientClosed || res.writableEnded) return;
+    if (!headersSent) {
+      headersSent = true;
+      res.status(200);
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Lumaire-Mode', mode);
+    }
+    if (!res.write(chunk)) {
+      proc.stdout?.pause();
+      res.once('drain', () => {
+        if (!clientClosed) proc.stdout?.resume();
+      });
+    }
+  });
 
   proc.stderr?.on('data', (chunk) => {
     const msg = String(chunk).trim();
@@ -717,13 +796,21 @@ function streamFfmpegTranscode(
   proc.on('error', (err) => {
     console.error('ffmpeg spawn error:', err);
     cleanup();
-    if (!res.headersSent) res.status(500).json({ error: 'Compatibility streaming unavailable.' });
-    else res.end();
+    if (!headersSent && !res.headersSent) {
+      res.status(500).json({ error: 'Compatibility streaming unavailable.' });
+    } else if (!res.writableEnded) {
+      res.end();
+    }
   });
 
   proc.on('close', () => {
     internalGrants.delete(nonce);
-    if (!res.writableEnded) res.end();
+    if (clientClosed) return;
+    if (!headersSent && !res.headersSent) {
+      res.status(502).json({ error: 'Compatibility streaming failed to start.' });
+    } else if (!res.writableEnded) {
+      res.end();
+    }
   });
 }
 
@@ -961,7 +1048,7 @@ async function startServer() {
       return;
     }
     const modeParam = req.query.mode === 'audio-remux' ? 'audio-remux' : 'transcode';
-    streamFfmpegTranscode(req, res, session.accessToken, fileId, modeParam, req.query.start);
+    void streamFfmpegTranscode(req, res, session.accessToken, fileId, modeParam, req.query.start);
   });
 
   // Subtitle proxy with SRT -> WebVTT conversion
@@ -1136,8 +1223,15 @@ async function startServer() {
 
   async function extractVideoFrameJpeg(accessToken: string, fileId: string): Promise<Buffer | null> {
     await acquireFrameSlot();
+    let internalBaseUrl: string;
+    try {
+      internalBaseUrl = await getInternalBaseUrl();
+    } catch {
+      releaseFrameSlot();
+      return null;
+    }
     const nonce = createInternalGrant(accessToken, fileId);
-    const inputUrl = `http://127.0.0.1:${PORT}/api/drive/internal/${nonce}`;
+    const inputUrl = `${internalBaseUrl}/api/drive/internal/${nonce}`;
     return new Promise((resolve) => {
       const trySeek = (seekSec: number): Promise<Buffer | null> =>
         new Promise((resolve) => {
@@ -2283,7 +2377,7 @@ async function startServer() {
         closeRoom(roomId, 'The host’s Google Drive session expired.');
       });
     } else if (mode === 'audio-remux' || mode === 'transcode') {
-      streamFfmpegTranscode(req, res, session.accessToken, room.media.fileId, mode, req.query.start);
+      void streamFfmpegTranscode(req, res, session.accessToken, room.media.fileId, mode, req.query.start);
     } else {
       res.status(400).json({ error: 'Unsupported stream mode.' });
     }
@@ -2525,7 +2619,7 @@ async function startServer() {
     }
     const { grant, session } = resolved;
     const modeParam = req.query.mode === 'audio-remux' ? 'audio-remux' : 'transcode';
-    streamFfmpegTranscode(req, res, session.accessToken, grant.fileId, modeParam, req.query.start);
+    void streamFfmpegTranscode(req, res, session.accessToken, grant.fileId, modeParam, req.query.start);
   });
 
   app.options('/api/cast/subtitle/:token/:subId', (_req: Request, res: Response) => {

@@ -1601,6 +1601,7 @@ export function CinemaPlayer({
             if (
               supportsTranscoding &&
               playbackMode === 'direct' &&
+              (!probeInfo || probeInfo.needsAudioTranscode) &&
               !audioCheckDoneRef.current &&
               !video.paused &&
               !video.muted &&
