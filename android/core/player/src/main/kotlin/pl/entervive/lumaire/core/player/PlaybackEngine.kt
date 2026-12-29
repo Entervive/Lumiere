@@ -12,6 +12,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
@@ -90,8 +91,9 @@ class LumairePlaybackEngine(
     context: Context,
     httpClient: OkHttpClient,
 ) {
-    private val dataSourceFactory = OkHttpDataSource.Factory(httpClient)
+    private val okHttpDataSourceFactory = OkHttpDataSource.Factory(httpClient)
         .setUserAgent("Lumaire-Android/1.0")
+    private val dataSourceFactory = DefaultDataSource.Factory(context.applicationContext, okHttpDataSourceFactory)
 
     private val audioAttributes = AudioAttributes.Builder()
         .setUsage(C.USAGE_MEDIA)

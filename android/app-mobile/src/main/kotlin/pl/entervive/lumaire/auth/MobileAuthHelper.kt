@@ -1,7 +1,9 @@
 package pl.entervive.lumaire.auth
 
+import android.accounts.Account
 import android.app.Activity
 import android.content.IntentSender
+import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
@@ -46,12 +48,18 @@ class MobileAuthHelper {
         throw IllegalStateException("Unexpected Google credential type.")
     }
 
-    suspend fun requestDriveReadonlyAuthorization(activity: Activity): DriveAuthOutcome =
+    suspend fun requestDriveReadonlyAuthorization(
+        activity: Activity,
+        accountEmail: String? = null,
+    ): DriveAuthOutcome =
         suspendCancellableCoroutine { cont ->
             val authClient = Identity.getAuthorizationClient(activity)
-            val request = AuthorizationRequest.builder()
+            val builder = AuthorizationRequest.builder()
                 .setRequestedScopes(listOf(Scope(LumaireConfig.DRIVE_READONLY_SCOPE)))
-                .build()
+            if (!accountEmail.isNullOrBlank()) {
+                builder.setAccount(Account(accountEmail, "com.google"))
+            }
+            val request = builder.build()
             authClient.authorize(request)
                 .addOnSuccessListener { result: AuthorizationResult ->
                     val token = result.accessToken
@@ -67,4 +75,11 @@ class MobileAuthHelper {
                     cont.resumeWithException(e)
                 }
         }
+
+    suspend fun clearCredentialState(activity: Activity) {
+        try {
+            CredentialManager.create(activity).clearCredentialState(ClearCredentialStateRequest())
+        } catch (_: Exception) {
+        }
+    }
 }
