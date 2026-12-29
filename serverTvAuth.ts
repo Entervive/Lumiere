@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import type { Express, Request, Response } from 'express';
 import { loadFirebaseConfig, verifyFirebaseIdToken } from './serverSyncApi.ts';
+import type { GoogleTokenRefreshResult } from './serverGoogleOAuth.ts';
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const CODE_RE = /^[A-Z0-9]{6}$/;
@@ -22,6 +23,8 @@ interface ConnectedFolderPayload {
 interface ApprovedTvPayload {
   driveAccessToken: string;
   firebaseIdToken: string;
+  firebaseRefreshToken?: string;
+  tvDriveRefreshToken?: string;
   mediaSessionId: string;
   mediaSessionExpiresAt: number;
   connectedFolders: ConnectedFolderPayload[];
@@ -47,11 +50,34 @@ interface TvPairingSession {
 
 export interface TvAuthDeps {
   baseDir: string;
-  createMediaSession: (accessToken: string, userEmail?: string) => {
+  createMediaSession: (opts: {
+    accessToken: string;
+    refreshToken?: string;
+    accessTokenExpiresAt?: number;
+    userEmail?: string;
+  }) => {
     sessionId: string;
     expiresAt: number;
   };
-  resolveDriveTokenFromRequest?: (req: Request) => string | null;
+  resolveDriveSessionFromRequest?: (req: Request) => Promise<{
+    accessToken: string;
+    refreshToken?: string;
+    accessTokenExpiresAt?: number;
+    userEmail?: string;
+  } | null>;
+  sealTvDriveRefreshToken?: (payload: {
+    rt: string;
+    uid: string;
+    email?: string;
+    iat: number;
+  }) => string | null;
+  unsealTvDriveRefreshToken?: (sealed: string) => {
+    rt: string;
+    uid: string;
+    email?: string;
+    iat: number;
+  } | null;
+  refreshDriveToken?: (rt: string) => Promise<GoogleTokenRefreshResult>;
 }
 
 const sessionsById = new Map<string, TvPairingSession>();
@@ -84,6 +110,8 @@ function deleteSession(session: TvPairingSession): void {
   if (session.approvedPayload) {
     session.approvedPayload.driveAccessToken = '';
     session.approvedPayload.firebaseIdToken = '';
+    session.approvedPayload.firebaseRefreshToken = undefined;
+    session.approvedPayload.tvDriveRefreshToken = undefined;
     session.approvedPayload = undefined;
   }
   sessionsById.delete(session.sessionId);
@@ -245,9 +273,18 @@ export function registerTvAuthRoutes(app: Express, deps: TvAuthDeps): void {
     const code = normalizeCode(req.body?.code);
     const firebaseIdToken =
       typeof req.body?.firebaseIdToken === 'string' ? req.body.firebaseIdToken.trim() : '';
+    const firebaseRefreshTokenRaw =
+      typeof req.body?.firebaseRefreshToken === 'string' ? req.body.firebaseRefreshToken.trim() : '';
+    const firebaseRefreshToken =
+      firebaseRefreshTokenRaw.length >= 16 && firebaseRefreshTokenRaw.length <= 2048
+        ? firebaseRefreshTokenRaw
+        : undefined;
     const bodyDriveToken =
       typeof req.body?.driveAccessToken === 'string' ? req.body.driveAccessToken.trim() : '';
-    const driveAccessToken = bodyDriveToken || (deps.resolveDriveTokenFromRequest?.(req) || '').trim();
+    const reqDriveSession = deps.resolveDriveSessionFromRequest
+      ? await deps.resolveDriveSessionFromRequest(req)
+      : null;
+    const driveAccessToken = bodyDriveToken || (reqDriveSession?.accessToken || '').trim();
     const requestedDisplayName = cleanText(req.body?.displayName, 80);
 
     const rawFolders = Array.isArray(req.body?.connectedFolders) ? req.body.connectedFolders : [];
@@ -324,12 +361,37 @@ export function registerTvAuthRoutes(app: Express, deps: TvAuthDeps): void {
       }
 
       const email = verifiedUser.email || driveAbout.user?.emailAddress;
-      const mediaSession = deps.createMediaSession(driveAccessToken, email);
+      const canInheritRt = Boolean(
+        reqDriveSession?.refreshToken &&
+          (!reqDriveSession.userEmail ||
+            !email ||
+            reqDriveSession.userEmail.toLowerCase() === email.toLowerCase())
+      );
+      const inheritedRt = canInheritRt ? reqDriveSession?.refreshToken : undefined;
+      const inheritedExpiresAt = canInheritRt ? reqDriveSession?.accessTokenExpiresAt : undefined;
+
+      const mediaSession = deps.createMediaSession({
+        accessToken: driveAccessToken,
+        refreshToken: inheritedRt,
+        accessTokenExpiresAt: inheritedExpiresAt,
+        userEmail: email,
+      });
+      const tvDriveRefreshToken =
+        inheritedRt && deps.sealTvDriveRefreshToken
+          ? deps.sealTvDriveRefreshToken({
+              rt: inheritedRt,
+              uid: verifiedUser.uid,
+              email,
+              iat: Date.now(),
+            }) || undefined
+          : undefined;
 
       session.status = 'approved';
       session.approvedPayload = {
         driveAccessToken,
         firebaseIdToken,
+        firebaseRefreshToken,
+        tvDriveRefreshToken,
         mediaSessionId: mediaSession.sessionId,
         mediaSessionExpiresAt: mediaSession.expiresAt,
         connectedFolders,
@@ -351,6 +413,84 @@ export function registerTvAuthRoutes(app: Express, deps: TvAuthDeps): void {
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to verify sign-in.';
       res.status(401).json({ error: msg });
+    }
+  });
+
+  // TV refreshes its read-only Drive access token + media session using a server-sealed refresh token
+  app.post('/api/tv-auth/refresh', async (req: Request, res: Response) => {
+    pruneExpiredSessions();
+    if (!checkRateLimit('refresh', req.ip || '', 30)) {
+      res.status(429).json({ error: 'Too many token refresh attempts. Please wait a moment.' });
+      return;
+    }
+
+    const firebaseIdToken =
+      typeof req.body?.firebaseIdToken === 'string' ? req.body.firebaseIdToken.trim() : '';
+    const sealedRt =
+      typeof req.body?.tvDriveRefreshToken === 'string' ? req.body.tvDriveRefreshToken.trim() : '';
+
+    if (!firebaseIdToken || !sealedRt) {
+      res.status(400).json({ error: 'Missing refresh credentials.' });
+      return;
+    }
+    if (!deps.unsealTvDriveRefreshToken || !deps.refreshDriveToken) {
+      res.status(503).json({ error: 'TV token refresh is not configured on this server.' });
+      return;
+    }
+
+    const firebaseConfig = loadFirebaseConfig(deps.baseDir);
+    if (!firebaseConfig.projectId) {
+      res.status(503).json({ error: 'Firebase authentication is not configured on this server.' });
+      return;
+    }
+
+    try {
+      const verifiedUser = await verifyFirebaseIdToken(firebaseIdToken, firebaseConfig.projectId);
+      const unsealed = deps.unsealTvDriveRefreshToken(sealedRt);
+      if (!unsealed || unsealed.uid !== verifiedUser.uid) {
+        res.status(401).json({ error: 'Invalid TV refresh token.' });
+        return;
+      }
+
+      const refreshed = await deps.refreshDriveToken(unsealed.rt);
+      if (!refreshed.ok) {
+        res.status(refreshed.permanent ? 401 : 503).json({
+          error: refreshed.permanent
+            ? 'Google Drive access expired. Please re-pair your TV.'
+            : 'Temporarily unable to refresh Google Drive session.',
+        });
+        return;
+      }
+
+      const activeRt = refreshed.refreshToken || unsealed.rt;
+      const driveTokenExpiresAt = Date.now() + refreshed.expiresInSec * 1000;
+      const email = verifiedUser.email || unsealed.email;
+      const mediaSession = deps.createMediaSession({
+        accessToken: refreshed.accessToken,
+        refreshToken: activeRt,
+        accessTokenExpiresAt: driveTokenExpiresAt,
+        userEmail: email,
+      });
+      const nextSealedRt =
+        refreshed.refreshToken && deps.sealTvDriveRefreshToken
+          ? deps.sealTvDriveRefreshToken({
+              rt: activeRt,
+              uid: verifiedUser.uid,
+              email,
+              iat: Date.now(),
+            }) || sealedRt
+          : sealedRt;
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        driveAccessToken: refreshed.accessToken,
+        driveTokenExpiresAt,
+        mediaSessionId: mediaSession.sessionId,
+        mediaSessionExpiresAt: mediaSession.expiresAt,
+        tvDriveRefreshToken: nextSealedRt,
+      });
+    } catch {
+      res.status(401).json({ error: 'Invalid or expired Firebase ID token.' });
     }
   });
 
@@ -392,6 +532,8 @@ export function registerTvAuthRoutes(app: Express, deps: TvAuthDeps): void {
         status: 'approved',
         driveAccessToken: payload.driveAccessToken,
         firebaseIdToken: payload.firebaseIdToken,
+        firebaseRefreshToken: payload.firebaseRefreshToken,
+        tvDriveRefreshToken: payload.tvDriveRefreshToken,
         mediaSessionId: payload.mediaSessionId,
         mediaSessionExpiresAt: payload.mediaSessionExpiresAt,
         connectedFolders: payload.connectedFolders,

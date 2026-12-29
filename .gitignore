@@ -9,3 +9,4 @@ coverage/
 .cache/
 server.js
 server-prod.mjs
+.kotlin/

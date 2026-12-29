@@ -327,7 +327,7 @@ function sanitizePreferencesBody(uid: string, raw: Record<string, unknown>) {
     schemaVersion: 1,
     autoplayNext: Boolean(settings.autoplayNext ?? true),
     defaultSpeed: clamp(Number(settings.defaultSpeed ?? 1), 0.25, 4, 1),
-    rememberSubtitles: Boolean(settings.rememberSubtitles ?? true),
+    rememberSubtitles: Boolean(settings.rememberSubtitles ?? false),
     autoSkipIntro: Boolean(settings.autoSkipIntro ?? false),
     autoSkipRecap: Boolean(settings.autoSkipRecap ?? false),
     subtitleSize: SUB_SIZES.has(size) ? size : 'md',
@@ -531,39 +531,70 @@ async function fsListCollection(
   pageSize = 300
 ): Promise<Array<Record<string, unknown>>> {
   const url = `${firestoreBaseUrl(cfg)}/users/${encodeURIComponent(uid)}:runQuery`;
-  const limit = Math.min(500, Math.max(1, pageSize));
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${idToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      structuredQuery: {
-        from: [{ collectionId }],
-        where: {
-          fieldFilter: {
-            field: { fieldPath: 'ownerId' },
-            op: 'EQUAL',
-            value: { stringValue: uid },
-          },
-        },
-        limit,
-      },
-    }),
-  });
-  if (res.status === 404) return [];
-  if (!res.ok) {
-    const txt = await res.text().catch(() => '');
-    throw new Error(`Firestore list failed (${res.status}): ${txt.slice(0, 180)}`);
-  }
-  const rows = (await res.json()) as Array<{
-    document?: { name?: string; fields?: Record<string, FsValue> };
-  }>;
-  if (!Array.isArray(rows)) return [];
+  const chunkLimit = Math.min(500, Math.max(1, pageSize));
+  const maxDocs = 2000;
   const out: Array<Record<string, unknown>> = [];
-  for (const row of rows) {
-    if (row?.document) out.push(fromFsDoc(row.document));
+  let cursorName: string | null = null;
+  let useOrderedPagination = true;
+
+  while (out.length < maxDocs) {
+    const structuredQuery: Record<string, unknown> = {
+      from: [{ collectionId }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: 'ownerId' },
+          op: 'EQUAL',
+          value: { stringValue: uid },
+        },
+      },
+      limit: Math.min(chunkLimit, maxDocs - out.length),
+    };
+    if (useOrderedPagination) {
+      structuredQuery.orderBy = [{ field: { fieldPath: '__name__' }, direction: 'ASCENDING' }];
+      if (cursorName) {
+        structuredQuery.startAt = {
+          values: [{ referenceValue: cursorName }],
+          before: false,
+        };
+      }
+    }
+
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ structuredQuery }),
+    });
+    if (res.status === 404) return out;
+    if (res.status === 400 && useOrderedPagination && !cursorName) {
+      // Fall back cleanly if Firestore rejects ordered __name__ pagination on this database
+      useOrderedPagination = false;
+      continue;
+    }
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      throw new Error(`Firestore list failed (${res.status}): ${txt.slice(0, 180)}`);
+    }
+    const rows = (await res.json()) as Array<{
+      document?: { name?: string; fields?: Record<string, FsValue> };
+    }>;
+    if (!Array.isArray(rows) || rows.length === 0) break;
+
+    let pageCount = 0;
+    let lastDocName: string | null = null;
+    for (const row of rows) {
+      if (row?.document) {
+        out.push(fromFsDoc(row.document));
+        if (typeof row.document.name === 'string') lastDocName = row.document.name;
+        pageCount += 1;
+      }
+    }
+    if (!useOrderedPagination || pageCount < chunkLimit || !lastDocName || lastDocName === cursorName) {
+      break;
+    }
+    cursorName = lastDocName;
   }
   return out;
 }
@@ -687,14 +718,15 @@ export function registerSyncApiRoutes(app: Express, baseDir: string): void {
     const origin = req.headers.origin;
     const appUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
     const hostHeader = req.headers['x-forwarded-host'] || req.headers.host;
+    const isProd = process.env.NODE_ENV === 'production';
     if (origin && typeof hostHeader === 'string') {
       const hostName = hostHeader.split(',')[0].trim();
       const allowed =
-        origin === appUrl ||
+        (Boolean(appUrl) && origin === appUrl) ||
         origin === `https://${hostName}` ||
         origin === `http://${hostName}` ||
-        origin.startsWith('http://localhost:') ||
-        origin.startsWith('http://127.0.0.1:');
+        (!isProd &&
+          (origin.startsWith('http://localhost:') || origin.startsWith('http://127.0.0.1:')));
       if (allowed) {
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Vary', 'Origin');
@@ -735,14 +767,15 @@ export function registerSyncApiRoutes(app: Express, baseDir: string): void {
     const origin = req.headers.origin;
     const appUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
     const hostHeader = req.headers['x-forwarded-host'] || req.headers.host;
+    const isProd = process.env.NODE_ENV === 'production';
     if (origin && typeof hostHeader === 'string') {
       const hostName = hostHeader.split(',')[0].trim();
       const allowed =
-        origin === appUrl ||
+        (Boolean(appUrl) && origin === appUrl) ||
         origin === `https://${hostName}` ||
         origin === `http://${hostName}` ||
-        origin.startsWith('http://localhost:') ||
-        origin.startsWith('http://127.0.0.1:');
+        (!isProd &&
+          (origin.startsWith('http://localhost:') || origin.startsWith('http://127.0.0.1:')));
       if (allowed) {
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Vary', 'Origin');

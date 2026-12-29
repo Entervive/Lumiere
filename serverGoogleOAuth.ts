@@ -5,13 +5,14 @@ export const REFRESH_TOKEN_COOKIE = 'lumaire_drive_rt';
 export const REFRESH_COOKIE_TTL_SEC = 30 * 24 * 60 * 60; // 30 days
 
 const OAUTH_STATE_COOKIE = 'lumaire_oauth_state';
+const OAUTH_STATE_DOMAIN = 'lumaire-oauth-state-v1';
+const REFRESH_TOKEN_DOMAIN = 'lumaire-drive-rt-v1';
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
-const MAX_OAUTH_STATES = 200;
 
 interface PendingOAuthState {
   state: string;
   codeVerifier: string;
-  createdAt: number;
+  iat: number;
   mode: 'popup' | 'redirect';
 }
 
@@ -20,6 +21,10 @@ interface RefreshCookiePayload {
   email?: string;
   iat: number;
 }
+
+export type GoogleTokenRefreshResult =
+  | { ok: true; accessToken: string; expiresInSec: number; refreshToken?: string }
+  | { ok: false; permanent: boolean; status?: number; error?: string };
 
 export interface GoogleOAuthRouteDeps {
   isSecureRequest: (req: Request) => boolean;
@@ -33,21 +38,6 @@ export interface GoogleOAuthRouteDeps {
   }) => { sessionId: string; expiresAt: number };
 }
 
-const oauthStates = new Map<string, PendingOAuthState>();
-
-function pruneOAuthStates(now = Date.now()) {
-  for (const [key, entry] of oauthStates.entries()) {
-    if (now - entry.createdAt > OAUTH_STATE_TTL_MS) {
-      oauthStates.delete(key);
-    }
-  }
-  while (oauthStates.size >= MAX_OAUTH_STATES) {
-    const oldest = oauthStates.keys().next().value;
-    if (!oldest) break;
-    oauthStates.delete(oldest);
-  }
-}
-
 export function isGoogleOfflineOAuthConfigured(): boolean {
   return Boolean(
     process.env.GOOGLE_OAUTH_CLIENT_ID?.trim() &&
@@ -55,18 +45,18 @@ export function isGoogleOfflineOAuthConfigured(): boolean {
   );
 }
 
-function getEncryptionKey(): Buffer | null {
+function getEncryptionKey(domain = REFRESH_TOKEN_DOMAIN): Buffer | null {
   const secret =
     process.env.SESSION_SECRET?.trim() ||
     process.env.GOOGLE_OAUTH_CLIENT_SECRET?.trim() ||
     '';
   if (!secret) return null;
-  return crypto.createHash('sha256').update(`lumaire-drive-rt-v1:${secret}`).digest();
+  return crypto.createHash('sha256').update(`${domain}:${secret}`).digest();
 }
 
-export function encryptRefreshCookie(payload: RefreshCookiePayload): string | null {
-  const key = getEncryptionKey();
-  if (!key || !payload.rt) return null;
+export function encryptSealedPayload<T>(domain: string, payload: T): string | null {
+  const key = getEncryptionKey(domain);
+  if (!key) return null;
   try {
     const iv = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
@@ -79,9 +69,9 @@ export function encryptRefreshCookie(payload: RefreshCookiePayload): string | nu
   }
 }
 
-export function decryptRefreshCookie(raw: string | null): RefreshCookiePayload | null {
+export function decryptSealedPayload<T>(domain: string, raw: string | null): T | null {
   if (!raw) return null;
-  const key = getEncryptionKey();
+  const key = getEncryptionKey(domain);
   if (!key) return null;
   const parts = raw.split('.');
   if (parts.length !== 4 || parts[0] !== 'v1') return null;
@@ -93,19 +83,28 @@ export function decryptRefreshCookie(raw: string | null): RefreshCookiePayload |
     const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
     decipher.setAuthTag(tag);
     const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
-    const parsed = JSON.parse(decrypted) as Partial<RefreshCookiePayload>;
-    if (!parsed || typeof parsed.rt !== 'string' || !parsed.rt) return null;
-    return {
-      rt: parsed.rt,
-      email: typeof parsed.email === 'string' ? parsed.email : undefined,
-      iat: typeof parsed.iat === 'number' ? parsed.iat : 0,
-    };
+    return JSON.parse(decrypted) as T;
   } catch {
     return null;
   }
 }
 
-function appendSetCookie(res: Response, cookieValue: string) {
+export function encryptRefreshCookie(payload: RefreshCookiePayload): string | null {
+  if (!payload.rt) return null;
+  return encryptSealedPayload(REFRESH_TOKEN_DOMAIN, payload);
+}
+
+export function decryptRefreshCookie(raw: string | null): RefreshCookiePayload | null {
+  const parsed = decryptSealedPayload<Partial<RefreshCookiePayload>>(REFRESH_TOKEN_DOMAIN, raw);
+  if (!parsed || typeof parsed.rt !== 'string' || !parsed.rt) return null;
+  return {
+    rt: parsed.rt,
+    email: typeof parsed.email === 'string' ? parsed.email : undefined,
+    iat: typeof parsed.iat === 'number' ? parsed.iat : 0,
+  };
+}
+
+export function appendSetCookie(res: Response, cookieValue: string) {
   const existing = res.getHeader('Set-Cookie');
   if (!existing) {
     res.setHeader('Set-Cookie', cookieValue);
@@ -148,9 +147,9 @@ export function clearRefreshTokenCookie(_req: Request, res: Response, isSecure: 
   appendSetCookie(res, parts.join('; '));
 }
 
-function setStateCookie(res: Response, state: string, isSecure: boolean) {
+function setStateCookie(res: Response, sealedState: string, isSecure: boolean) {
   const parts = [
-    `${OAUTH_STATE_COOKIE}=${encodeURIComponent(state)}`,
+    `${OAUTH_STATE_COOKIE}=${sealedState}`,
     'HttpOnly',
     'SameSite=Lax',
     'Path=/api/auth/google',
@@ -190,10 +189,12 @@ function getRedirectUri(req: Request, isSecure: boolean): string {
 
 export async function refreshGoogleAccessToken(
   refreshToken: string
-): Promise<{ accessToken: string; expiresInSec: number; refreshToken?: string } | null> {
+): Promise<GoogleTokenRefreshResult> {
   const clientId = process.env.GOOGLE_OAUTH_CLIENT_ID?.trim();
   const clientSecret = process.env.GOOGLE_OAUTH_CLIENT_SECRET?.trim();
-  if (!clientId || !clientSecret || !refreshToken) return null;
+  if (!clientId || !clientSecret || !refreshToken) {
+    return { ok: false, permanent: false, error: 'OAuth credentials not configured.' };
+  }
 
   try {
     const body = new URLSearchParams({
@@ -208,20 +209,42 @@ export async function refreshGoogleAccessToken(
       body: body.toString(),
       signal: AbortSignal.timeout(10000),
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      let errCode = '';
+      try {
+        const errData = (await res.json()) as { error?: string };
+        if (typeof errData.error === 'string') errCode = errData.error;
+      } catch {
+        // non-JSON response
+      }
+      const permanent =
+        (res.status === 400 || res.status === 401) &&
+        (errCode === 'invalid_grant' ||
+          errCode === 'unauthorized_client' ||
+          errCode === 'invalid_client' ||
+          !errCode);
+      return { ok: false, permanent, status: res.status, error: errCode || `HTTP ${res.status}` };
+    }
     const data = (await res.json()) as {
       access_token?: string;
       expires_in?: number;
       refresh_token?: string;
     };
-    if (!data.access_token) return null;
+    if (!data.access_token) {
+      return { ok: false, permanent: false, error: 'Missing access_token in response.' };
+    }
     return {
+      ok: true,
       accessToken: data.access_token,
       expiresInSec: Number(data.expires_in) > 0 ? Number(data.expires_in) : 3600,
       refreshToken: typeof data.refresh_token === 'string' && data.refresh_token ? data.refresh_token : undefined,
     };
-  } catch {
-    return null;
+  } catch (err) {
+    return {
+      ok: false,
+      permanent: false,
+      error: err instanceof Error ? err.message : 'Network error refreshing token.',
+    };
   }
 }
 
@@ -250,14 +273,23 @@ function escapeJsonForScript(value: unknown): string {
 
 function renderPopupResultHtml(
   payload:
-    | { type: 'lumaire:drive-oauth'; ok: true; sessionId: string; userEmail?: string; expiresAt: number }
+    | {
+        type: 'lumaire:drive-oauth';
+        ok: true;
+        sessionId: string;
+        userEmail?: string;
+        expiresAt: number;
+        persistent: boolean;
+      }
     | { type: 'lumaire:drive-oauth'; ok: false; error: string },
   mode: 'popup' | 'redirect'
 ): string {
   const safeJson = escapeJsonForScript(payload);
   const title = payload.ok ? 'Google Drive connected' : 'Connection failed';
   const bodyText = payload.ok
-    ? 'Google Drive is connected with a persistent 30-day session. You can close this window.'
+    ? payload.persistent
+      ? 'Google Drive is connected with a persistent 30-day session. You can close this window.'
+      : 'Google Drive is connected. You can close this window.'
     : payload.error;
   const fallbackScript =
     mode === 'redirect' && payload.ok
@@ -320,14 +352,17 @@ export function registerGoogleOAuthRoutes(app: Express, deps: GoogleOAuthRouteDe
     const codeVerifier = crypto.randomBytes(32).toString('base64url');
     const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
 
-    pruneOAuthStates();
-    oauthStates.set(state, {
+    const sealedState = encryptSealedPayload<PendingOAuthState>(OAUTH_STATE_DOMAIN, {
       state,
       codeVerifier,
-      createdAt: Date.now(),
+      iat: Date.now(),
       mode,
     });
-    setStateCookie(res, state, isSecure);
+    if (!sealedState) {
+      res.status(503).json({ error: 'OAuth state encryption is unavailable on this server.' });
+      return;
+    }
+    setStateCookie(res, sealedState, isSecure);
 
     const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
     authUrl.searchParams.set('client_id', clientId);
@@ -352,22 +387,23 @@ export function registerGoogleOAuthRoutes(app: Express, deps: GoogleOAuthRouteDe
 
   app.get('/api/auth/google/callback', async (req: Request, res: Response) => {
     const isSecure = deps.isSecureRequest(req);
-    const stateCookie = deps.getCookie(req, OAUTH_STATE_COOKIE) || '';
+    const stateCookieRaw = deps.getCookie(req, OAUTH_STATE_COOKIE);
     clearStateCookie(res, isSecure);
     res.setHeader('Cache-Control', 'no-store');
 
     const stateParam = typeof req.query.state === 'string' ? req.query.state : '';
-    const storedState = stateParam ? oauthStates.get(stateParam) : undefined;
-    if (stateParam) oauthStates.delete(stateParam);
-    const mode: 'popup' | 'redirect' = storedState?.mode || 'popup';
+    const storedState = decryptSealedPayload<PendingOAuthState>(OAUTH_STATE_DOMAIN, stateCookieRaw);
+    const mode: 'popup' | 'redirect' = storedState?.mode === 'redirect' ? 'redirect' : 'popup';
 
     if (
       !isGoogleOfflineOAuthConfigured() ||
       !stateParam ||
-      !stateCookie ||
       !storedState ||
-      Date.now() - storedState.createdAt > OAUTH_STATE_TTL_MS ||
-      !safeEqualString(stateParam, stateCookie)
+      typeof storedState.state !== 'string' ||
+      typeof storedState.codeVerifier !== 'string' ||
+      typeof storedState.iat !== 'number' ||
+      Date.now() - storedState.iat > OAUTH_STATE_TTL_MS ||
+      !safeEqualString(stateParam, storedState.state)
     ) {
       res
         .status(400)
@@ -528,6 +564,7 @@ export function registerGoogleOAuthRoutes(app: Express, deps: GoogleOAuthRouteDe
               sessionId,
               userEmail,
               expiresAt,
+              persistent: Boolean(refreshToken),
             },
             mode
           )
