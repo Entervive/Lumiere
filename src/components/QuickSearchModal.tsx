@@ -210,7 +210,9 @@ export function QuickSearchModal({
               ep.episodeNumber
             ).padStart(2, '0')}`;
             const epArtTitle =
-              art?.episodes?.[`${ep.seasonNumber}x${ep.episodeNumber}`]?.title || ep.title;
+              art?.episodes?.[code.toUpperCase()]?.title ||
+              art?.episodes?.[`${ep.seasonNumber}x${ep.episodeNumber}`]?.title ||
+              ep.title;
             const epHay = `${code} ${ep.seasonNumber}x${ep.episodeNumber} ${epArtTitle} ${ep.title}`.toLowerCase();
             if (epHay.includes(q)) {
               epMatchesForSeries += 1;
@@ -341,7 +343,12 @@ export function QuickSearchModal({
                 const isSelected = idx === selectedIndex;
                 const art = artworkMap[res.item.id];
                 const epStill = res.episode
-                  ? art?.episodes?.[`${res.episode.seasonNumber}x${res.episode.episodeNumber}`]
+                  ? art?.episodes?.[
+                      `S${String(res.episode.seasonNumber).padStart(2, '0')}E${String(
+                        res.episode.episodeNumber
+                      ).padStart(2, '0')}`
+                    ]?.imageUrl ||
+                    art?.episodes?.[`${res.episode.seasonNumber}x${res.episode.episodeNumber}`]
                       ?.imageUrl
                   : undefined;
 

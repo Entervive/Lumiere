@@ -81,6 +81,19 @@ interface LocalSubtitleTrack {
   url: string;
 }
 
+interface OnlineSubtitleResult {
+  id: string;
+  lang: string;
+  languageName: string;
+  fileName: string;
+  url: string;
+}
+
+function appendQueryParam(url: string, key: string, value: string): string {
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}${encodeURIComponent(key)}=${encodeURIComponent(value)}`;
+}
+
 function convertSrtToVttBlob(raw: string): string {
   const cleaned = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const vtt = cleaned.trimStart().startsWith('WEBVTT')
@@ -155,16 +168,20 @@ export function CinemaPlayer({
   // Playback state
   const [playbackMode, setPlaybackMode] = useState<PlaybackMode>('direct');
   const triedModesRef = useRef<Set<PlaybackMode>>(new Set());
+  const userSelectedModeRef = useRef(false);
   const audioCheckDoneRef = useRef(false);
   const blackScreenCheckedRef = useRef(false);
   const blackScreenTimerRef = useRef<number | null>(null);
   const [transcodeStartSec, setTranscodeStartSec] = useState(0);
+  const [scrubPreviewSec, setScrubPreviewSec] = useState<number | null>(null);
   const [probeInfo, setProbeInfo] = useState<ProbeInfo | null>(null);
   const [isProbing, setIsProbing] = useState(false);
-
-  useEffect(() => {
-    triedModesRef.current.add(playbackMode);
-  }, [playbackMode]);
+  const localSubUrlsRef = useRef<string[]>([]);
+  const [onlineSubs, setOnlineSubs] = useState<OnlineSubtitleResult[]>([]);
+  const [onlineSubsLoading, setOnlineSubsLoading] = useState(false);
+  const [onlineSubsError, setOnlineSubsError] = useState<string | null>(null);
+  const [onlineSubsSearched, setOnlineSubsSearched] = useState(false);
+  const [loadedOnlineSubs, setLoadedOnlineSubs] = useState<Array<{ id: string; label: string; sourceUrl: string }>>([]);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [isBuffering, setIsBuffering] = useState(true);
@@ -249,7 +266,15 @@ export function CinemaPlayer({
         };
       }
       return {
-        mediaSrc: `/api/drive/transcode/${encodeURIComponent(sessionId)}/${encodeURIComponent(file.id)}?mode=${playbackMode}&start=${transcodeStartSec.toFixed(1)}`,
+        mediaSrc: appendQueryParam(
+          appendQueryParam(
+            `/api/drive/transcode/${encodeURIComponent(sessionId)}/${encodeURIComponent(file.id)}`,
+            'mode',
+            playbackMode
+          ),
+          'start',
+          transcodeStartSec.toFixed(1)
+        ),
         isHlsSource: false,
       };
     }
@@ -263,7 +288,7 @@ export function CinemaPlayer({
           playbackMode === 'audio-remux' ? roomMedia.audioRemuxUrl : roomMedia.transcodeUrl;
         if (base) {
           return {
-            mediaSrc: `${base}?start=${transcodeStartSec.toFixed(1)}`,
+            mediaSrc: appendQueryParam(base, 'start', transcodeStartSec.toFixed(1)),
             isHlsSource: false,
           };
         }
@@ -300,12 +325,15 @@ export function CinemaPlayer({
   // Unified subtitle tracks
   const subtitleOptions = useMemo(() => {
     const tracks: LocalSubtitleTrack[] = [];
+    const offsetParam = isTranscodeMode && transcodeStartSec > 0.25 ? transcodeStartSec.toFixed(2) : null;
+    const withOffset = (rawUrl: string) =>
+      offsetParam ? appendQueryParam(rawUrl, 'offset', offsetParam) : rawUrl;
     if (file && sessionId) {
       file.subtitles.forEach((s) => {
         tracks.push({
           id: `drive:${s.id}`,
           label: s.language,
-          url: `/api/drive/subtitle/${encodeURIComponent(sessionId)}/${encodeURIComponent(s.id)}`,
+          url: withOffset(`/api/drive/subtitle/${encodeURIComponent(sessionId)}/${encodeURIComponent(s.id)}`),
         });
       });
     } else if (roomMedia?.subtitles) {
@@ -314,11 +342,18 @@ export function CinemaPlayer({
           tracks.push({
             id: `room:${s.id}`,
             label: s.language,
-            url: s.url,
+            url: withOffset(s.url),
           });
         }
       });
     }
+    loadedOnlineSubs.forEach((s) => {
+      tracks.push({
+        id: s.id,
+        label: s.label,
+        url: withOffset(`/api/subtitles/fetch?url=${encodeURIComponent(s.sourceUrl)}`),
+      });
+    });
     if (customSource?.localSubtitleUrl) {
       tracks.push({
         id: 'custom:local',
@@ -327,7 +362,7 @@ export function CinemaPlayer({
       });
     }
     return [...tracks, ...localSubs];
-  }, [file, sessionId, roomMedia, customSource, localSubs]);
+  }, [file, sessionId, roomMedia, customSource, localSubs, loadedOnlineSubs, isTranscodeMode, transcodeStartSec]);
 
   // Build Chromecast/AirPlay media descriptor for active playback item
   const resolvedPosterUrl = posterUrl || roomMedia?.thumbUrl || undefined;
@@ -463,16 +498,17 @@ export function CinemaPlayer({
         initialProgress && initialProgress.positionSec >= 10 && !initialProgress.completed
           ? initialProgress.positionSec
           : 0;
-      void remoteCast.startChromecast(resumeStart, 'direct');
+      void remoteCast.startChromecast(resumeStart, remoteCast.castMode || 'direct');
     }
     prevCastFileIdRef.current = file?.id;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [file?.id, remoteCast.castConnected]);
 
-  // Reset state when switching Drive file / episode
+  // Reset state when switching Drive file / episode / Watch Together media
   useEffect(() => {
     hasSeekedInitial.current = false;
     triedModesRef.current.clear();
+    userSelectedModeRef.current = false;
     audioCheckDoneRef.current = false;
     blackScreenCheckedRef.current = false;
     if (blackScreenTimerRef.current) {
@@ -482,11 +518,16 @@ export function CinemaPlayer({
     setErrorMsg(null);
     setIsBuffering(true);
     setTranscodeStartSec(0);
+    setScrubPreviewSec(null);
     setCurrentTime(0);
     setNextCountdown(null);
     setShowEpisodeDrawer(false);
     setProbeInfo(null);
     setPlaybackMode('direct');
+    setOnlineSubs([]);
+    setOnlineSubsError(null);
+    setOnlineSubsSearched(false);
+    setLoadedOnlineSubs([]);
 
     const dur = file?.durationMs
       ? file.durationMs / 1000
@@ -501,7 +542,13 @@ export function CinemaPlayer({
       abortController = new AbortController();
       setIsProbing(true);
       fetch(probeUrl, { signal: abortController.signal })
-        .then((r) => (r.ok ? r.json() : null))
+        .then((r) => {
+          if (r.status === 401 && onSessionExpired) {
+            onSessionExpired();
+            return null;
+          }
+          return r.ok ? r.json() : null;
+        })
         .then((info: ProbeInfo | null) => {
           if (abortController?.signal.aborted || !info) return;
           setProbeInfo(info);
@@ -566,7 +613,7 @@ export function CinemaPlayer({
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [file?.id, customSource?.url, probeUrl]);
+  }, [file?.id, customSource?.url, probeUrl, roomMedia?.mediaKey]);
 
   // Attach HLS.js for .m3u8 streams (defer until initial codec probe finishes to avoid wasted direct download)
   useEffect(() => {
@@ -650,12 +697,12 @@ export function CinemaPlayer({
   // Cleanup local subtitle blobs and AudioContext on unmount
   useEffect(() => {
     return () => {
-      localSubs.forEach((s) => URL.revokeObjectURL(s.url));
+      localSubUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
+      localSubUrlsRef.current = [];
       if (audioCtxRef.current) {
         audioCtxRef.current.close().catch(() => {});
       }
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Apply subtitle track selection AND live cue timing offset
@@ -664,7 +711,13 @@ export function CinemaPlayer({
     if (!video) return;
     for (let i = 0; i < video.textTracks.length; i += 1) {
       const track = video.textTracks[i];
-      track.mode = track.label === activeSubId ? 'showing' : 'disabled';
+      const trackId = (track as TextTrack & { id?: string }).id || '';
+      const matched = trackId ? trackId === activeSubId : track.label === activeSubId;
+      track.mode = matched ? 'showing' : 'disabled';
+      const isLocalBlob =
+        (trackId || track.label).startsWith('local:') ||
+        (trackId || track.label) === 'custom:local';
+      const effectiveDelay = isLocalBlob && isTranscodeMode ? delaySec - transcodeStartSec : delaySec;
       const cues = track.cues;
       if (!cues) continue;
       for (let j = 0; j < cues.length; j += 1) {
@@ -675,13 +728,13 @@ export function CinemaPlayer({
           base = { start: cue.startTime, end: cue.endTime };
           cueBaselinesRef.current.set(cue, base);
         }
-        const nextStart = Math.max(0, base.start + delaySec);
-        const nextEnd = Math.max(nextStart + 0.1, base.end + delaySec);
+        const nextStart = Math.max(0, base.start + effectiveDelay);
+        const nextEnd = Math.max(nextStart + 0.1, base.end + effectiveDelay);
         if (Math.abs(cue.startTime - nextStart) > 0.01) cue.startTime = nextStart;
         if (Math.abs(cue.endTime - nextEnd) > 0.01) cue.endTime = nextEnd;
       }
     }
-  }, [activeSubId]);
+  }, [activeSubId, isTranscodeMode, transcodeStartSec]);
 
   useEffect(() => {
     applySubtitleTiming(enhancements.subtitleStyle.delaySec);
@@ -696,21 +749,33 @@ export function CinemaPlayer({
     if (videoRef.current) videoRef.current.playbackRate = speed;
   }, [speed]);
 
+  const castStateRef = useRef({
+    connected: remoteCast.castConnected,
+    time: remoteCast.remoteTime,
+    duration: remoteCast.remoteDuration,
+  });
+  castStateRef.current = {
+    connected: remoteCast.castConnected,
+    time: remoteCast.remoteTime,
+    duration: remoteCast.remoteDuration,
+  };
+
   // Save watch progress locally for Drive files (supports both local video and Chromecast TV playback)
   useEffect(() => {
     if (!file || !onSaveProgress) return;
     const persist = () => {
       const video = videoRef.current;
-      const effPos = remoteCast.castConnected
-        ? remoteCast.remoteTime
+      const cs = castStateRef.current;
+      const effPos = cs.connected
+        ? cs.time
         : video
         ? isTranscodeMode
           ? transcodeStartSec + video.currentTime
           : video.currentTime
         : 0;
       const effDur =
-        remoteCast.castConnected && remoteCast.remoteDuration > 0
-          ? remoteCast.remoteDuration
+        cs.connected && cs.duration > 0
+          ? cs.duration
           : knownDuration > 0
           ? knownDuration
           : video && Number.isFinite(video.duration)
@@ -725,16 +790,7 @@ export function CinemaPlayer({
       window.clearInterval(interval);
       persist();
     };
-  }, [
-    file,
-    onSaveProgress,
-    isTranscodeMode,
-    transcodeStartSec,
-    knownDuration,
-    remoteCast.castConnected,
-    remoteCast.remoteTime,
-    remoteCast.remoteDuration,
-  ]);
+  }, [file, onSaveProgress, isTranscodeMode, transcodeStartSec, knownDuration]);
 
   // Autoplay next episode countdown
   useEffect(() => {
@@ -838,6 +894,9 @@ export function CinemaPlayer({
     }
   }, [isTranscodeMode, transcodeStartSec]);
 
+  const applyRemotePlaybackRef = useRef(applyRemotePlayback);
+  applyRemotePlaybackRef.current = applyRemotePlayback;
+
   useEffect(() => {
     if (!room) {
       shouldStayConnectedRef.current = false;
@@ -885,12 +944,12 @@ export function CinemaPlayer({
             if (rm.durationSec > 0) setKnownDuration(rm.durationSec);
           }
           if (msg.playback) {
-            applyRemotePlayback(msg.playback as RoomPlaybackState, msg.serverNow as number | undefined);
+            applyRemotePlaybackRef.current(msg.playback as RoomPlaybackState, msg.serverNow as number | undefined);
           }
         } else if (msg.type === 'room:presence') {
           setMembers((msg.members as RoomMember[]) || []);
         } else if (msg.type === 'playback:update' && msg.playback) {
-          applyRemotePlayback(msg.playback as RoomPlaybackState, msg.serverNow as number | undefined);
+          applyRemotePlaybackRef.current(msg.playback as RoomPlaybackState, msg.serverNow as number | undefined);
         } else if (msg.type === 'playback:change-media') {
           if (isGuestMode && msg.media) {
             const rm = msg.media as RoomMediaInfo;
@@ -901,7 +960,7 @@ export function CinemaPlayer({
             if (rm.durationSec > 0) setKnownDuration(rm.durationSec);
           }
           if (msg.playback) {
-            applyRemotePlayback(msg.playback as RoomPlaybackState, msg.serverNow as number | undefined);
+            applyRemotePlaybackRef.current(msg.playback as RoomPlaybackState, msg.serverNow as number | undefined);
           }
         } else if (msg.type === 'chat:message' && msg.message) {
           const incoming = msg.message as RoomChatMessage;
@@ -1035,8 +1094,16 @@ export function CinemaPlayer({
     wsRef.current.send(JSON.stringify({ type: 'reaction:send', emoji }));
   };
 
+  const handleExitPlayer = useCallback(() => {
+    if (room?.isHost && room.hostSecret) {
+      void closeWatchRoom(room.roomId, room.hostSecret);
+    }
+    onClose();
+  }, [room, onClose]);
+
   // Switch between Direct / Audio Remux / Compatibility Transcode
   const switchPlaybackMode = async (nextMode: PlaybackMode) => {
+    userSelectedModeRef.current = true;
     const curPos = isTranscodeMode ? transcodeStartSec + (videoRef.current?.currentTime || 0) : (videoRef.current?.currentTime || currentTime);
     setOpenMenu('none');
     setErrorMsg(null);
@@ -1177,30 +1244,54 @@ export function CinemaPlayer({
     return () => document.removeEventListener('fullscreenchange', onFs);
   }, []);
 
-  // Keyboard shortcuts
+  // Lock body scroll once for player lifetime
+  useEffect(() => {
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = '';
+    };
+  }, []);
+
+  const keyHandlersRef = useRef({
+    togglePlay: () => {},
+    seekBy: (_d: number) => {},
+    toggleMute: () => {},
+    toggleFullscreen: () => {},
+    handleExitPlayer: () => {},
+    triggerSkip: () => {},
+    openMenu,
+    showEpisodeDrawer,
+    volume,
+    castConnected: remoteCast.castConnected,
+    remoteVolume: remoteCast.remoteVolume,
+    castSetVolume: remoteCast.castSetVolume,
+  });
+
+  // Keyboard shortcuts (bound once via refs)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement || e.target instanceof HTMLTextAreaElement) return;
+      const kh = keyHandlersRef.current;
       switch (e.key.toLowerCase()) {
         case ' ':
         case 'k':
           e.preventDefault();
-          togglePlay();
+          kh.togglePlay();
           break;
         case 'arrowleft':
           e.preventDefault();
-          seekBy(-10);
+          kh.seekBy(-10);
           break;
         case 'arrowright':
           e.preventDefault();
-          seekBy(10);
+          kh.seekBy(10);
           break;
         case 'arrowup':
           e.preventDefault();
-          if (remoteCast.castConnected) {
-            remoteCast.castSetVolume(Math.min(1, remoteCast.remoteVolume + 0.1));
+          if (kh.castConnected) {
+            kh.castSetVolume(Math.min(1, kh.remoteVolume + 0.1));
           } else if (videoRef.current) {
-            const v = Math.min(1, volume + 0.1);
+            const v = Math.min(1, kh.volume + 0.1);
             setVolume(v);
             setIsMuted(false);
             videoRef.current.volume = v;
@@ -1209,75 +1300,52 @@ export function CinemaPlayer({
           break;
         case 'arrowdown':
           e.preventDefault();
-          if (remoteCast.castConnected) {
-            remoteCast.castSetVolume(Math.max(0, remoteCast.remoteVolume - 0.1));
+          if (kh.castConnected) {
+            kh.castSetVolume(Math.max(0, kh.remoteVolume - 0.1));
           } else if (videoRef.current) {
-            const v = Math.max(0, volume - 0.1);
+            const v = Math.max(0, kh.volume - 0.1);
             setVolume(v);
             videoRef.current.volume = v;
           }
           break;
         case 'm':
-          toggleMute();
+          kh.toggleMute();
           break;
         case 'f':
-          toggleFullscreen();
+          kh.toggleFullscreen();
           break;
-        case 's': {
-          if (activeSkipPrompt && activeSkipPrompt.endSec !== null) {
-            e.preventDefault();
-            triggerSkipSegment(activeSkipPrompt.kind, activeSkipPrompt.endSec, false);
-          }
+        case 's':
+          kh.triggerSkip();
           break;
-        }
         case 'escape':
-          if (openMenu !== 'none' || showEpisodeDrawer) {
+          if (kh.openMenu !== 'none' || kh.showEpisodeDrawer) {
             setOpenMenu('none');
             setShowEpisodeDrawer(false);
           } else {
-            onClose();
+            kh.handleExitPlayer();
           }
           break;
       }
     };
     window.addEventListener('keydown', onKey);
-    document.body.style.overflow = 'hidden';
     return () => {
       window.removeEventListener('keydown', onKey);
-      document.body.style.overflow = '';
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    volume,
-    isMuted,
-    openMenu,
-    showEpisodeDrawer,
-    currentTime,
-    transcodeStartSec,
-    isTranscodeMode,
-    isPlaying,
-    remoteCast.castConnected,
-    remoteCast.remoteVolume,
-    remoteCast.remoteTime,
-    segments,
-    knownDuration,
-  ]);
+  }, []);
 
   const handleVideoError = async () => {
     setIsBuffering(false);
     // Auto-cycle through untried playback modes for Drive files
     if (supportsTranscoding) {
-      if (playbackMode === 'direct') {
+      if (file && sessionId) {
         try {
-          if (mediaSrc) {
-            const probe = await fetch(mediaSrc, { headers: { Range: 'bytes=0-1' } });
-            if (probe.status === 401 && onSessionExpired) {
-              onSessionExpired();
-              return;
-            }
+          const check = await fetch('/api/drive/media-session/current', { credentials: 'same-origin' });
+          if (check.status === 401 && onSessionExpired) {
+            onSessionExpired();
+            return;
           }
         } catch {
-          // continue to auto-fallback
+          // ignore transient network check error
         }
       }
       triedModesRef.current.add(playbackMode);
@@ -1311,10 +1379,51 @@ export function CinemaPlayer({
   const attachSubtitleFile = async (picked: File) => {
     const text = await picked.text();
     const url = convertSrtToVttBlob(text);
+    localSubUrlsRef.current.push(url);
     const id = `local:${Date.now()}`;
     setLocalSubs((prev) => [...prev, { id, label: picked.name.replace(/\.(srt|vtt)$/i, ''), url }]);
     setActiveSubId(id);
     setOpenMenu('none');
+  };
+
+  const handleSearchOnlineSubtitles = async () => {
+    if (!imdbId || onlineSubsLoading) return;
+    setOnlineSubsLoading(true);
+    setOnlineSubsError(null);
+    setOnlineSubsSearched(true);
+    try {
+      const params = new URLSearchParams({
+        imdbId,
+        kind: item?.kind === 'series' ? 'series' : 'movie',
+      });
+      if (item?.kind === 'series' && episode) {
+        params.set('season', String(episode.seasonNumber));
+        params.set('episode', String(episode.episodeNumber));
+      }
+      const res = await fetch(`/api/subtitles/search?${params.toString()}`);
+      const data = (await res.json().catch(() => ({}))) as { results?: OnlineSubtitleResult[]; error?: string };
+      if (!res.ok) {
+        setOnlineSubs([]);
+        setOnlineSubsError(data.error || 'Could not search online subtitles.');
+        return;
+      }
+      setOnlineSubs(Array.isArray(data.results) ? data.results : []);
+    } catch {
+      setOnlineSubs([]);
+      setOnlineSubsError('Unable to reach online subtitle search.');
+    } finally {
+      setOnlineSubsLoading(false);
+    }
+  };
+
+  const handleSelectOnlineSubtitle = (sub: OnlineSubtitleResult) => {
+    const id = `online:${sub.id}`;
+    setLoadedOnlineSubs((prev) =>
+      prev.some((s) => s.id === id)
+        ? prev
+        : [...prev, { id, label: `${sub.languageName} (Online)`, sourceUrl: sub.url }]
+    );
+    setActiveSubId(id);
   };
 
   const effectivePlaying = remoteCast.castConnected ? !remoteCast.remoteIsPaused : isPlaying;
@@ -1417,6 +1526,25 @@ export function CinemaPlayer({
     }
   };
 
+  keyHandlersRef.current = {
+    togglePlay,
+    seekBy,
+    toggleMute,
+    toggleFullscreen,
+    handleExitPlayer,
+    triggerSkip: () => {
+      if (activeSkipPrompt && activeSkipPrompt.endSec !== null) {
+        triggerSkipSegment(activeSkipPrompt.kind, activeSkipPrompt.endSec, false);
+      }
+    },
+    openMenu,
+    showEpisodeDrawer,
+    volume,
+    castConnected: remoteCast.castConnected,
+    remoteVolume: remoteCast.remoteVolume,
+    castSetVolume: remoteCast.castSetVolume,
+  };
+
   // Optional auto-skip for intros & recaps (runs once per episode/movie per segment)
   useEffect(() => {
     if (!activeSkipPrompt || !effectivePlaying || room) return;
@@ -1517,7 +1645,7 @@ export function CinemaPlayer({
           playsInline
           x-webkit-airplay="allow"
           disableRemotePlayback={false}
-          crossOrigin={customSource?.sourceKind === 'url' ? undefined : 'anonymous'}
+          crossOrigin={customSource?.sourceKind === 'url' || roomMedia?.sourceKind === 'url' ? undefined : 'anonymous'}
           style={{ ...subtitleCssVars, filter: videoFilterCss }}
           className="lumaire-video w-full h-full object-contain bg-black cursor-pointer"
           onClick={togglePlay}
@@ -1600,6 +1728,7 @@ export function CinemaPlayer({
             // Runtime silent-audio check for Direct Play files with unsupported audio codec (e.g. AC3/DTS/EAC3)
             if (
               supportsTranscoding &&
+              !userSelectedModeRef.current &&
               playbackMode === 'direct' &&
               (!probeInfo || probeInfo.needsAudioTranscode) &&
               !audioCheckDoneRef.current &&
@@ -1668,8 +1797,9 @@ export function CinemaPlayer({
           {subtitleOptions.map((sub) => (
             <track
               key={sub.id}
+              id={sub.id}
               kind="subtitles"
-              label={sub.id}
+              label={sub.label}
               src={sub.url}
               default={activeSubId === sub.id}
             />
@@ -2045,12 +2175,7 @@ export function CinemaPlayer({
           <div className="flex items-center gap-4 min-w-0">
             <button
               type="button"
-              onClick={() => {
-                if (room?.isHost && room.hostSecret) {
-                  void closeWatchRoom(room.roomId, room.hostSecret);
-                }
-                onClose();
-              }}
+              onClick={handleExitPlayer}
               aria-label="Exit player"
               className="w-10 h-10 rounded-full bg-black/50 hover:bg-white/16 border border-white/12 flex items-center justify-center transition-colors shrink-0 cursor-pointer"
             >
@@ -2137,7 +2262,13 @@ export function CinemaPlayer({
               />
               <div
                 className="absolute inset-y-0 left-0 bg-[#f2a93b]"
-                style={{ width: `${progressPct}%` }}
+                style={{
+                  width: `${
+                    effectiveDuration > 0
+                      ? Math.min(100, ((scrubPreviewSec ?? effectiveTime) / effectiveDuration) * 100)
+                      : progressPct
+                  }%`,
+                }}
               />
             </div>
             <input
@@ -2145,9 +2276,44 @@ export function CinemaPlayer({
               min={0}
               max={effectiveDuration || 100}
               step={0.5}
-              value={Math.min(effectiveTime, effectiveDuration || 100)}
+              value={Math.min(scrubPreviewSec ?? effectiveTime, effectiveDuration || 100)}
               aria-label="Seek timeline"
-              onChange={(e) => seekToTime(Number(e.target.value))}
+              onChange={(e) => {
+                const nextSec = Number(e.target.value);
+                if (isTranscodeMode && !remoteCast.castConnected) {
+                  setScrubPreviewSec(nextSec);
+                } else {
+                  seekToTime(nextSec);
+                }
+              }}
+              onPointerUp={() => {
+                if (scrubPreviewSec !== null) {
+                  const target = scrubPreviewSec;
+                  setScrubPreviewSec(null);
+                  seekToTime(target);
+                }
+              }}
+              onMouseUp={() => {
+                if (scrubPreviewSec !== null) {
+                  const target = scrubPreviewSec;
+                  setScrubPreviewSec(null);
+                  seekToTime(target);
+                }
+              }}
+              onTouchEnd={() => {
+                if (scrubPreviewSec !== null) {
+                  const target = scrubPreviewSec;
+                  setScrubPreviewSec(null);
+                  seekToTime(target);
+                }
+              }}
+              onKeyUp={() => {
+                if (scrubPreviewSec !== null) {
+                  const target = scrubPreviewSec;
+                  setScrubPreviewSec(null);
+                  seekToTime(target);
+                }
+              }}
               className="lumaire-range lumaire-range-bare w-full relative z-10"
             />
           </div>
@@ -2340,7 +2506,47 @@ export function CinemaPlayer({
                       >
                         Load .srt / .vtt from device…
                       </button>
+                      {imdbId && !isGuestMode && (
+                        <button
+                          type="button"
+                          disabled={onlineSubsLoading}
+                          onClick={() => void handleSearchOnlineSubtitles()}
+                          className="w-full px-3 py-1.5 rounded-lg text-left text-xs text-[#f2a93b] hover:bg-white/8 cursor-pointer disabled:opacity-60"
+                        >
+                          {onlineSubsLoading ? 'Searching OpenSubtitles…' : 'Search online subtitles…'}
+                        </button>
+                      )}
                     </div>
+
+                    {imdbId && !isGuestMode && onlineSubsSearched && (
+                      <div className="pt-2 border-t border-white/8 space-y-1 max-h-32 overflow-y-auto">
+                        {onlineSubsError ? (
+                          <p className="px-2 text-[11px] text-rose-300">{onlineSubsError}</p>
+                        ) : onlineSubs.length === 0 && !onlineSubsLoading ? (
+                          <p className="px-2 text-[11px] text-[#9ca3af]">No online subtitles found.</p>
+                        ) : (
+                          onlineSubs.map((sub) => {
+                            const subTrackId = `online:${sub.id}`;
+                            return (
+                              <button
+                                key={sub.id}
+                                type="button"
+                                onClick={() => handleSelectOnlineSubtitle(sub)}
+                                className={`w-full px-2.5 py-1.5 rounded-lg text-left text-[11px] truncate cursor-pointer ${
+                                  activeSubId === subTrackId
+                                    ? 'bg-[#f2a93b]/15 text-[#f2a93b]'
+                                    : 'text-[#d1d5db] hover:bg-white/8'
+                                }`}
+                                title={sub.fileName}
+                              >
+                                <span className="font-medium">{sub.languageName}</span>
+                                <span className="text-[#9ca3af]"> · {sub.fileName}</span>
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    )}
 
                     <div className="pt-2.5 border-t border-white/8 space-y-2.5">
                       <div className="flex items-center justify-between gap-2">

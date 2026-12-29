@@ -135,7 +135,7 @@ export async function getGoogleOfflineOAuthStatus(): Promise<boolean> {
 
 export function connectDriveOfflinePopup(
   emailHint?: string
-): Promise<{ sessionId: string; userEmail?: string; expiresAt: number }> {
+): Promise<{ sessionId: string; userEmail?: string; expiresAt: number; persistent?: boolean }> {
   return new Promise((resolve, reject) => {
     const url = new URL('/api/auth/google/start', window.location.origin);
     url.searchParams.set('mode', 'popup');
@@ -170,6 +170,7 @@ export function connectDriveOfflinePopup(
         sessionId?: string;
         userEmail?: string;
         expiresAt?: number;
+        persistent?: boolean;
         error?: string;
       } | null;
       if (!data || data.type !== 'lumaire:drive-oauth') return;
@@ -186,6 +187,7 @@ export function connectDriveOfflinePopup(
           sessionId: data.sessionId,
           userEmail: data.userEmail,
           expiresAt: Number(data.expiresAt || 0),
+          persistent: Boolean(data.persistent),
         });
       } else {
         reject(new Error(data.error || 'Could not connect Google Drive.'));
@@ -203,11 +205,15 @@ export function connectDriveOfflinePopup(
   });
 }
 
-export async function revokeMediaSession(sessionId: string | null): Promise<void> {
+export async function revokeMediaSession(
+  sessionId: string | null,
+  opts?: { preserveRefresh?: boolean }
+): Promise<void> {
   try {
-    const url = sessionId
+    const base = sessionId
       ? `/api/drive/media-session/${encodeURIComponent(sessionId)}`
       : '/api/drive/media-session';
+    const url = opts?.preserveRefresh ? `${base}?preserveRefresh=1` : base;
     await fetch(url, {
       method: 'DELETE',
       credentials: 'same-origin',
@@ -273,31 +279,6 @@ export async function listSubfolders(
   } while (pageToken && folders.length < 400);
 
   return folders;
-}
-
-export async function countVideosInFolderQuick(
-  accessToken: string,
-  folderId: string
-): Promise<number> {
-  const safeId = folderId.replace(/'/g, "\\'");
-  const q = `'${safeId}' in parents and (mimeType contains 'video/' or name contains '.mkv' or name contains '.mp4') and trashed = false`;
-  const params = new URLSearchParams({
-    q,
-    pageSize: '25',
-    fields: 'files(id)',
-    supportsAllDrives: 'true',
-    includeItemsFromAllDrives: 'true',
-  });
-  try {
-    const data = await driveFetch<{ files?: Array<{ id: string }> }>(
-      `${DRIVE_API}/files?${params.toString()}`,
-      accessToken
-    );
-    return data.files?.length || 0;
-  } catch (err) {
-    if (err instanceof AuthExpiredError) throw err;
-    return 0;
-  }
 }
 
 function detectLanguage(subtitleName: string, baseVideoStem: string): string {
@@ -441,7 +422,7 @@ export async function syncDriveLibrary(
 
     do {
       const params = new URLSearchParams({
-        q: `(mimeType contains 'video/' or name contains '.mkv' or name contains '.mp4' or name contains '.mov' or name contains '.webm' or name contains '.srt' or name contains '.vtt') and trashed = false`,
+        q: `(mimeType contains 'video/' or name contains '.mkv' or name contains '.mp4' or name contains '.mov' or name contains '.webm' or name contains '.avi' or name contains '.m4v' or name contains '.ts' or name contains '.m2ts' or name contains '.srt' or name contains '.vtt') and trashed = false`,
         pageSize: '100',
         fields,
         supportsAllDrives: 'true',

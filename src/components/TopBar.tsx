@@ -8,6 +8,7 @@ interface TopBarProps {
   onSync: () => void;
   isSyncing: boolean;
   hasFolders: boolean;
+  forceSolid?: boolean;
 }
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string }> = [
@@ -24,6 +25,7 @@ export function TopBar({
   onSync,
   isSyncing,
   hasFolders,
+  forceSolid = false,
 }: TopBarProps) {
   const [scrolled, setScrolled] = useState(false);
 
@@ -34,10 +36,12 @@ export function TopBar({
     return () => window.removeEventListener('scroll', onScroll);
   }, []);
 
+  const isSolid = scrolled || forceSolid;
+
   return (
     <header
       className={`fixed top-0 inset-x-0 z-40 transition-colors duration-200 ${
-        scrolled
+        isSolid
           ? 'bg-[#050505]/92 backdrop-blur-md border-b border-white/8'
           : 'bg-gradient-to-b from-[#050505]/90 via-[#050505]/55 to-transparent border-b border-transparent'
       }`}

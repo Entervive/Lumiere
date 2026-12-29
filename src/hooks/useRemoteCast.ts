@@ -39,6 +39,31 @@ interface UseRemoteCastOptions {
 
 let castSdkInitialized = false;
 
+function toBcp47Lang(label?: string): string {
+  const token = (label || '').trim().toLowerCase().split(/[\s._(-]/)[0] || '';
+  const map: Record<string, string> = {
+    en: 'en', eng: 'en', english: 'en',
+    pl: 'pl', pol: 'pl', polish: 'pl',
+    es: 'es', spa: 'es', spanish: 'es',
+    fr: 'fr', fra: 'fr', fre: 'fr', french: 'fr',
+    de: 'de', deu: 'de', ger: 'de', german: 'de',
+    it: 'it', ita: 'it', italian: 'it',
+    pt: 'pt', por: 'pt', pob: 'pt-BR', portuguese: 'pt',
+    nl: 'nl', nld: 'nl', dut: 'nl', dutch: 'nl',
+    ja: 'ja', jpn: 'ja', japanese: 'ja',
+    ko: 'ko', kor: 'ko', korean: 'ko',
+    zh: 'zh', zho: 'zh', chi: 'zh', chinese: 'zh',
+    ru: 'ru', rus: 'ru', russian: 'ru',
+    uk: 'uk', ukr: 'uk', ukrainian: 'uk',
+    cs: 'cs', ces: 'cs', cze: 'cs', czech: 'cs',
+    sv: 'sv', swe: 'sv', swedish: 'sv',
+    no: 'no', nor: 'no', norwegian: 'no',
+    da: 'da', dan: 'da', danish: 'da',
+    fi: 'fi', fin: 'fi', finnish: 'fi',
+  };
+  return map[token] || 'en';
+}
+
 export function useRemoteCast({
   videoRef,
   descriptor,
@@ -135,12 +160,19 @@ export function useRemoteCast({
         if (!posterUrl && grant.thumbUrl) {
           posterUrl = toAbsoluteCastUrl(grant.thumbUrl);
         }
-        subtitleTracks = grant.subtitles.map((s) => ({
-          id: s.id,
-          label: s.language || s.name,
-          url: toAbsoluteCastUrl(s.url),
-          lang: (s.language || 'en').slice(0, 8),
-        }));
+        subtitleTracks = grant.subtitles.map((s) => {
+          const baseSubUrl = toAbsoluteCastUrl(s.url);
+          const subUrl =
+            mode !== 'direct' && startSec > 0.25
+              ? `${baseSubUrl}${baseSubUrl.includes('?') ? '&' : '?'}offset=${startSec.toFixed(2)}`
+              : baseSubUrl;
+          return {
+            id: s.id,
+            label: s.language || s.name,
+            url: subUrl,
+            lang: toBcp47Lang(s.language || s.name),
+          };
+        });
       } else if (desc.directUrl) {
         revokeActiveGrant();
         castTranscodeOffsetRef.current = 0;
@@ -302,7 +334,13 @@ export function useRemoteCast({
         setRemoteMuted(Boolean(player.isMuted));
         const st = String(player.playerState || 'IDLE');
         setRemotePlayerState(st);
-        if (prevPlayerStateRef.current === 'PLAYING' && st === 'IDLE' && player.isConnected) {
+        const idleReason = ctx.getCurrentSession()?.getMediaSession()?.idleReason;
+        if (
+          prevPlayerStateRef.current === 'PLAYING' &&
+          st === 'IDLE' &&
+          player.isConnected &&
+          idleReason === 'FINISHED'
+        ) {
           onRemoteEndedRef.current?.();
         }
         prevPlayerStateRef.current = st;

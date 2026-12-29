@@ -328,6 +328,7 @@ export interface RoomSubtitle {
 }
 
 export interface RoomMediaInfo {
+  mediaKey?: string;
   sourceKind: 'drive' | 'url';
   title: string;
   subtitleLabel?: string;

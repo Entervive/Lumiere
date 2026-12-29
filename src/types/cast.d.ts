@@ -99,6 +99,7 @@ export interface CastSessionInstance {
 }
 
 export interface CastMediaSessionInstance {
+  idleReason?: string;
   editTracksInfo(
     request: unknown,
     successCallback?: () => void,

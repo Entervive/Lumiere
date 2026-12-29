@@ -48,10 +48,17 @@ export const initAuth = (
   });
 };
 
-export const googleSignIn = async (): Promise<{ user: User; accessToken: string }> => {
+export const googleSignIn = async (
+  selectAccount = false
+): Promise<{ user: User; accessToken: string }> => {
   try {
     isSigningIn = true;
-    const result = await signInWithPopup(auth, provider);
+    const activeProvider = selectAccount ? new GoogleAuthProvider() : provider;
+    if (selectAccount) {
+      activeProvider.addScope('https://www.googleapis.com/auth/drive.readonly');
+      activeProvider.setCustomParameters({ prompt: 'select_account' });
+    }
+    const result = await signInWithPopup(auth, activeProvider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
       throw new Error('Could not obtain Google Drive access permission. Please try again.');
@@ -64,6 +71,9 @@ export const googleSignIn = async (): Promise<{ user: User; accessToken: string 
 };
 
 export const getAccessToken = (): string | null => cachedAccessToken;
+
+export const getCurrentRefreshToken = (): string | null =>
+  auth.currentUser?.refreshToken || null;
 
 export const getCurrentIdToken = async (forceRefresh = false): Promise<string | null> => {
   if (!auth.currentUser) return null;

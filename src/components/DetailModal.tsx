@@ -786,7 +786,7 @@ export function DetailModal({
                   <p className="text-xs text-[#9ca3af] mt-0.5">
                     {item.inferredDimensions
                       ? 'Quick tags based on folder cues — tap to customize.'
-                      : 'Custom tags saved in this browser.'}
+                      : 'Custom tags synced across your devices.'}
                   </p>
                 </div>
 

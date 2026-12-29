@@ -54,7 +54,7 @@ export function CollectionsView({
             Collections
           </h1>
           <p className="text-sm text-[#9ca3af] mt-1.5">
-            Group films and series into custom shelves saved locally in this browser.
+            Group films and series into custom shelves synced across your devices.
           </p>
         </div>
         <button

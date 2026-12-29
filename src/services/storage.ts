@@ -75,7 +75,7 @@ export const storage = {
     return {
       autoplayNext: saved.autoplayNext ?? true,
       defaultSpeed: typeof saved.defaultSpeed === 'number' ? saved.defaultSpeed : 1,
-      rememberSubtitles: saved.rememberSubtitles ?? true,
+      rememberSubtitles: saved.rememberSubtitles ?? false,
       autoSkipIntro: Boolean(saved.autoSkipIntro),
       autoSkipRecap: Boolean(saved.autoSkipRecap),
     };
@@ -135,5 +135,25 @@ export const storage = {
     window.localStorage.removeItem(KEYS.files);
     window.localStorage.removeItem(KEYS.folders);
     window.localStorage.removeItem(KEYS.syncSummary);
+  },
+
+  clearAccountData: () => {
+    for (const key of [
+      KEYS.folders,
+      KEYS.files,
+      KEYS.progress,
+      KEYS.userMeta,
+      KEYS.collections,
+      KEYS.settings,
+      KEYS.enhancements,
+      KEYS.syncSummary,
+      KEYS.artwork,
+      KEYS.cloudSyncEnabled,
+      KEYS.lastCloudSyncAt,
+      KEYS.collectionTombstones,
+      KEYS.preferencesUpdatedAt,
+    ]) {
+      window.localStorage.removeItem(key);
+    }
   },
 };

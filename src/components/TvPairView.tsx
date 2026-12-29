@@ -1,6 +1,11 @@
 import { useEffect, useState } from 'react';
 import { ArrowLeft, CheckCircle2, ShieldCheck, Tv } from 'lucide-react';
-import { getAccessToken, getCurrentIdToken, googleSignIn } from '../services/auth';
+import {
+  getAccessToken,
+  getCurrentIdToken,
+  getCurrentRefreshToken,
+  googleSignIn,
+} from '../services/auth';
 import { restoreMediaSession } from '../services/drive';
 import { storage } from '../services/storage';
 import { GoogleSignInButton } from './GoogleSignInButton';
@@ -45,12 +50,17 @@ export function TvPairView({
   useEffect(() => {
     let cancelled = false;
     void restoreMediaSession().then((restored) => {
-      if (!cancelled && restored) setHasCookieSession(true);
+      if (cancelled) return;
+      const emailMatches =
+        !restored?.userEmail ||
+        !signedInEmail ||
+        restored.userEmail.toLowerCase() === signedInEmail.toLowerCase();
+      setHasCookieSession(Boolean(restored && emailMatches));
     });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [signedInEmail]);
 
   useEffect(() => {
     const cleaned = normalizeCode(codeInput);
@@ -92,6 +102,7 @@ export function TvPairView({
   const submitAuthorization = async (
     code: string,
     firebaseIdToken: string,
+    firebaseRefreshToken?: string | null,
     driveAccessToken?: string | null,
     displayName?: string | null
   ) => {
@@ -102,6 +113,7 @@ export function TvPairView({
       body: JSON.stringify({
         code,
         firebaseIdToken,
+        firebaseRefreshToken: firebaseRefreshToken || undefined,
         driveAccessToken: driveAccessToken || undefined,
         displayName: displayName || undefined,
         connectedFolders: storage.getFolders(),
@@ -126,16 +138,18 @@ export function TvPairView({
     try {
       let accessToken = getAccessToken();
       let idToken = await getCurrentIdToken(true);
+      let refreshToken = getCurrentRefreshToken();
       let displayName = signedInName;
 
       if ((!accessToken && !hasCookieSession) || !idToken) {
         const result = await googleSignIn();
         accessToken = result.accessToken;
         idToken = await result.user.getIdToken(true);
+        refreshToken = result.user.refreshToken || refreshToken;
         displayName = result.user.displayName;
       }
 
-      await submitAuthorization(cleaned, idToken, accessToken, displayName);
+      await submitAuthorization(cleaned, idToken, refreshToken, accessToken, displayName);
     } catch (err) {
       setError(
         err instanceof Error
@@ -147,17 +161,18 @@ export function TvPairView({
     }
   };
 
-  const handleSignInAndApprove = async () => {
+  const handleSignInAndApprove = async (selectAccount = false) => {
     const cleaned = normalizeCode(codeInput);
     if (cleaned.length !== 6 || !codeInfo?.valid) return;
     setIsAuthorizing(true);
     setError(null);
     try {
-      const result = await googleSignIn();
+      const result = await googleSignIn(selectAccount);
       const idToken = await result.user.getIdToken(true);
       await submitAuthorization(
         cleaned,
         idToken,
+        result.user.refreshToken || null,
         result.accessToken,
         result.user.displayName
       );
@@ -279,7 +294,7 @@ export function TvPairView({
                       <button
                         type="button"
                         disabled={isAuthorizing}
-                        onClick={() => void handleSignInAndApprove()}
+                        onClick={() => void handleSignInAndApprove(true)}
                         className="w-full py-2.5 rounded-lg bg-white/8 hover:bg-white/14 text-xs font-medium text-[#f5f5f7] transition-colors cursor-pointer"
                       >
                         Use a different Google account

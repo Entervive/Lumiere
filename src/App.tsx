@@ -283,6 +283,7 @@ export default function App() {
   const pendingProgressTimersRef = useRef<Record<string, number>>({});
   const pendingSeriesTimersRef = useRef<Record<string, number>>({});
   const lastCloudSyncActiveUidRef = useRef<string | null>(null);
+  const authRecoveringRef = useRef(false);
 
   const showToast = useCallback(
     (text: string, tone: ToastMessage['tone'] = 'info') => {
@@ -292,19 +293,40 @@ export default function App() {
   );
 
   const handleAuthExpired = useCallback(() => {
-    clearCachedToken();
-    void revokeMediaSession(sessionIdRef.current);
-    setSessionId(null);
-    setAccessToken(null);
-    setActivePlayback(null);
-    if (cloudUidRef.current) {
-      setDriveNeedsReconnect(true);
-      showToast('Your Google Drive session expired. Click Reconnect Drive to continue.', 'error');
-    } else {
-      setNeedsAuth(true);
-      setAuthNotice('Your Google Drive session expired. Please sign in again to keep streaming.');
-    }
-  }, [showToast]);
+    if (authRecoveringRef.current) return;
+    authRecoveringRef.current = true;
+    void (async () => {
+      try {
+        const restored = await restoreMediaSession();
+        const currentEmail = user?.email?.toLowerCase();
+        const emailMatches =
+          !restored?.userEmail ||
+          !currentEmail ||
+          restored.userEmail.toLowerCase() === currentEmail;
+        if (restored && emailMatches && restored.sessionId !== sessionIdRef.current) {
+          setSessionId(restored.sessionId);
+          setIsPersistentSession(Boolean(restored.persistent));
+          setDriveNeedsReconnect(false);
+          return;
+        }
+        clearCachedToken();
+        void revokeMediaSession(sessionIdRef.current, { preserveRefresh: true });
+        setSessionId(null);
+        setAccessToken(null);
+        setIsPersistentSession(false);
+        setActivePlayback(null);
+        if (cloudUidRef.current) {
+          setDriveNeedsReconnect(true);
+          showToast('Your Google Drive session expired. Click Reconnect Drive to continue.', 'error');
+        } else {
+          setNeedsAuth(true);
+          setAuthNotice('Your Google Drive session expired. Please sign in again to keep streaming.');
+        }
+      } finally {
+        authRecoveringRef.current = false;
+      }
+    })();
+  }, [showToast, user?.email]);
 
   const ensureMediaSession = useCallback(
     async (token: string): Promise<string | null> => {
@@ -333,10 +355,30 @@ export default function App() {
     try {
       if (offlineOAuthEnabled) {
         const connected = await connectDriveOfflinePopup(user?.email || undefined);
+        if (
+          connected.userEmail &&
+          user?.email &&
+          connected.userEmail.toLowerCase() !== user.email.toLowerCase()
+        ) {
+          void revokeMediaSession(connected.sessionId, { preserveRefresh: false });
+          showToast(
+            `Connected account (${connected.userEmail}) does not match ${user.email}.`,
+            'error'
+          );
+          return null;
+        }
+        clearCachedToken();
+        setAccessToken(null);
         setSessionId(connected.sessionId);
         setDriveNeedsReconnect(false);
-        setIsPersistentSession(true);
-        showToast('Google Drive connected (30-day persistent session).', 'success');
+        const persistent = Boolean(connected.persistent);
+        setIsPersistentSession(persistent);
+        showToast(
+          persistent
+            ? 'Google Drive connected (30-day persistent session).'
+            : 'Google Drive connected (temporary session).',
+          'success'
+        );
         return {
           accessToken: `session:${connected.sessionId}`,
           sessionId: connected.sessionId,
@@ -500,7 +542,19 @@ export default function App() {
       setUser(result.user);
       setAccessToken(result.accessToken);
       setNeedsAuth(false);
-      await ensureMediaSession(result.accessToken);
+      const restored = await restoreMediaSession();
+      const emailMatches =
+        !restored?.userEmail ||
+        !result.user.email ||
+        restored.userEmail.toLowerCase() === result.user.email.toLowerCase();
+      if (restored && emailMatches && restored.persistent) {
+        setSessionId(restored.sessionId);
+        setIsPersistentSession(true);
+        setDriveNeedsReconnect(false);
+      } else {
+        setIsPersistentSession(false);
+        await ensureMediaSession(result.accessToken);
+      }
 
       const savedFolders = storage.getFolders();
       if (savedFolders.length === 0) {
@@ -520,10 +574,30 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
+    Object.values(pendingProgressTimersRef.current).forEach((t) => window.clearTimeout(t));
+    Object.values(pendingSeriesTimersRef.current).forEach((t) => window.clearTimeout(t));
+    pendingProgressTimersRef.current = {};
+    pendingSeriesTimersRef.current = {};
+    pendingProgressRef.current = {};
+    lastProgressPushAtRef.current = {};
+    lastCloudSyncActiveUidRef.current = null;
     await revokeMediaSession(sessionIdRef.current);
     await logout();
+    storage.clearAccountData();
+    setFolders([]);
+    setFiles([]);
+    setProgressMap({});
+    setUserMetaMap({});
+    setCollections([]);
+    setArtworkMap({});
+    setSyncSummary(null);
+    setCollectionTombstones({});
+    setPreferencesUpdatedAt(0);
+    setLastCloudSyncAt(null);
     setSessionId(null);
     setAccessToken(null);
+    setIsPersistentSession(false);
+    setDriveNeedsReconnect(false);
     setUser(null);
     setActivePlayback(null);
     setSelectedItemId(null);
@@ -1525,7 +1599,7 @@ export default function App() {
         );
       }
     },
-    [accessToken, ensureMediaSession, handleAuthExpired, progressMap, showToast, user]
+    [accessToken, ensureMediaSession, handleReconnectDrive, progressMap, showToast, user]
   );
 
   const handlePlayCustomSource = useCallback((source: CustomPlaybackSource) => {
@@ -1857,24 +1931,28 @@ export default function App() {
         onSync={handleSyncNow}
         isSyncing={isSyncing}
         hasFolders={folders.length > 0}
+        forceSolid={driveNeedsReconnect}
       />
 
       {!needsAuth && driveNeedsReconnect && (
-        <div className="fixed top-16 inset-x-0 z-30 bg-[#1a1308]/95 backdrop-blur-md border-b border-[#f2a93b]/35 shadow-lg">
-          <div className="max-w-[1440px] mx-auto px-5 sm:px-8 lg:px-12 py-2.5 flex flex-wrap items-center justify-between gap-3">
-            <p className="text-xs sm:text-sm text-[#f5d59c]">
-              Google Drive session expired — reconnect to stream or sync
-            </p>
-            <button
-              type="button"
-              disabled={isLoggingIn}
-              onClick={() => void handleReconnectDrive()}
-              className="px-3.5 py-1.5 rounded-lg bg-[#f2a93b] hover:bg-[#f5b95b] text-[#050505] text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
-            >
-              {isLoggingIn ? 'Reconnecting…' : 'Reconnect Drive'}
-            </button>
+        <>
+          <div className="fixed top-16 inset-x-0 z-30 bg-[#1a1308]/95 backdrop-blur-md border-b border-[#f2a93b]/35 shadow-lg">
+            <div className="max-w-[1440px] mx-auto px-5 sm:px-8 lg:px-12 py-2.5 flex flex-wrap items-center justify-between gap-3">
+              <p className="text-xs sm:text-sm text-[#f5d59c]">
+                Google Drive session expired — reconnect to stream or sync
+              </p>
+              <button
+                type="button"
+                disabled={isLoggingIn}
+                onClick={() => void handleReconnectDrive()}
+                className="px-3.5 py-1.5 rounded-lg bg-[#f2a93b] hover:bg-[#f5b95b] text-[#050505] text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
+              >
+                {isLoggingIn ? 'Reconnecting…' : 'Reconnect Drive'}
+              </button>
+            </div>
           </div>
-        </div>
+          <div className="h-[52px] sm:h-[44px]" aria-hidden="true" />
+        </>
       )}
 
       {activeTab === 'folders' && (
@@ -1882,6 +1960,8 @@ export default function App() {
           accessToken={driveCredential}
           userEmail={user?.email}
           userName={user?.displayName}
+          isPersistentSession={isPersistentSession}
+          offlineOAuthEnabled={offlineOAuthEnabled}
           connectedFolders={folders}
           syncSummary={syncSummary}
           isSyncing={isSyncing}
@@ -1900,6 +1980,15 @@ export default function App() {
           onClearHistory={handleClearHistory}
           onSignOut={handleSignOut}
           onAuthExpired={handleAuthExpired}
+          onReconnectDrive={() => void handleReconnectDrive()}
+          onOpenTvPair={() => {
+            try {
+              window.history.pushState({}, '', '/tv');
+            } catch {
+              // ignore
+            }
+            setTvPairRoute({ active: true, code: null });
+          }}
         />
       )}
 
@@ -2075,7 +2164,7 @@ export default function App() {
               )}
 
               {/* Interactive Dimensions & Browse Toolbar */}
-              <div className={activeTab === 'library' && hasActiveFilters ? 'pt-24' : 'pt-4'}>
+              <div className={activeTab === 'library' && hasActiveFilters ? 'pt-28' : 'pt-4'}>
                 <div className="max-w-[1440px] mx-auto px-5 sm:px-8 lg:px-12 mb-1">
                   <h2 className="font-display text-lg sm:text-xl font-semibold tracking-tight text-[#f5f5f7]">
                     {activeTab === 'library' ? 'Explore Your Library' : 'Filter & Sort'}

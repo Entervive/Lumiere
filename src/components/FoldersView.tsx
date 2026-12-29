@@ -31,6 +31,8 @@ interface FoldersViewProps {
   accessToken: string | null;
   userEmail?: string | null;
   userName?: string | null;
+  isPersistentSession?: boolean;
+  offlineOAuthEnabled?: boolean;
   connectedFolders: ConnectedFolder[];
   syncSummary: SyncSummary | null;
   isSyncing: boolean;
@@ -49,6 +51,8 @@ interface FoldersViewProps {
   onClearHistory: () => void;
   onSignOut: () => void;
   onAuthExpired: () => void;
+  onReconnectDrive?: () => void;
+  onOpenTvPair?: () => void;
 }
 
 interface Crumb {
@@ -61,6 +65,8 @@ export function FoldersView({
   accessToken,
   userEmail,
   userName,
+  isPersistentSession = false,
+  offlineOAuthEnabled = false,
   connectedFolders,
   syncSummary,
   isSyncing,
@@ -79,6 +85,8 @@ export function FoldersView({
   onClearHistory,
   onSignOut,
   onAuthExpired,
+  onReconnectDrive,
+  onOpenTvPair,
 }: FoldersViewProps) {
   const [sourceMode, setSourceMode] = useState<'my-drive' | 'shared-drives'>('my-drive');
   const [breadcrumbs, setBreadcrumbs] = useState<Crumb[]>([
@@ -342,7 +350,26 @@ export function FoldersView({
 
           {/* Folder listing */}
           <div className="divide-y divide-white/6 max-h-[430px] overflow-y-auto">
-            {isLoading ? (
+            {!accessToken ? (
+              <div className="p-8 text-center space-y-3">
+                <FolderOpen className="w-7 h-7 text-[#f2a93b]/80 mx-auto" aria-hidden="true" />
+                <p className="text-sm text-[#f5f5f7] font-medium">
+                  Connect Google Drive to browse folders
+                </p>
+                <p className="text-xs text-[#9ca3af] max-w-sm mx-auto">
+                  Your Drive session needs to be reconnected before loading folders or syncing new files.
+                </p>
+                {onReconnectDrive && (
+                  <button
+                    type="button"
+                    onClick={onReconnectDrive}
+                    className="inline-flex items-center px-4 py-2 rounded-lg bg-[#f2a93b] hover:bg-[#f5b95b] text-[#050505] text-xs font-semibold transition-colors cursor-pointer"
+                  >
+                    Reconnect Drive
+                  </button>
+                )}
+              </div>
+            ) : isLoading ? (
               <div className="p-5 space-y-3">
                 {[0, 1, 2, 3].map((i) => (
                   <div key={i} className="h-11 rounded-lg lumaire-skeleton" />
@@ -636,6 +663,28 @@ export function FoldersView({
                 {userEmail && userName && (
                   <p className="text-[11px] text-[#9ca3af] truncate">{userEmail}</p>
                 )}
+                {accessToken && (
+                  <div className="flex flex-wrap items-center gap-2 mt-1.5">
+                    <span
+                      className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-medium ${
+                        isPersistentSession
+                          ? 'bg-[#f2a93b]/15 text-[#f2a93b]'
+                          : 'bg-white/8 text-[#b4b7bf]'
+                      }`}
+                    >
+                      {isPersistentSession ? '30-day persistent' : 'Temporary session'}
+                    </span>
+                    {offlineOAuthEnabled && !isPersistentSession && onReconnectDrive && (
+                      <button
+                        type="button"
+                        onClick={onReconnectDrive}
+                        className="text-[11px] text-[#f2a93b] hover:text-[#f5b95b] font-medium cursor-pointer"
+                      >
+                        Enable 30-day session
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
               {!confirmClear ? (
@@ -731,12 +780,19 @@ export function FoldersView({
                     Approve a 6-character sign-in code shown on Lumaire for TV.
                   </p>
                 </div>
-                <a
-                  href="/tv"
-                  className="inline-flex items-center px-3 py-1.5 rounded-lg bg-white/8 hover:bg-white/14 text-xs font-medium text-[#f5f5f7] transition-colors whitespace-nowrap shrink-0"
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (onOpenTvPair) {
+                      onOpenTvPair();
+                    } else {
+                      window.location.href = '/tv';
+                    }
+                  }}
+                  className="inline-flex items-center px-3 py-1.5 rounded-lg bg-white/8 hover:bg-white/14 text-xs font-medium text-[#f5f5f7] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   Link a TV
-                </a>
+                </button>
               </div>
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[#9ca3af]">
                 <a

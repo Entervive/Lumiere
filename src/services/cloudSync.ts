@@ -218,7 +218,7 @@ function parsePreferencesDoc(data: Record<string, unknown>): {
     settings: {
       autoplayNext: Boolean(data.autoplayNext ?? true),
       defaultSpeed: clamp(Number(data.defaultSpeed), 0.25, 4, 1),
-      rememberSubtitles: Boolean(data.rememberSubtitles ?? true),
+      rememberSubtitles: Boolean(data.rememberSubtitles ?? false),
       autoSkipIntro: Boolean(data.autoSkipIntro ?? false),
       autoSkipRecap: Boolean(data.autoSkipRecap ?? false),
     },
