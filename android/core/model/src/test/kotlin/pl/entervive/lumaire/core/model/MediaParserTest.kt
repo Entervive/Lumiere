@@ -84,4 +84,115 @@ class MediaParserTest {
         assertEquals("next-episode", upNext.first().reason)
         assertEquals("ep2", upNext.first().file.id)
     }
+
+    @Test
+    fun mergesTypoFolderAndExplicitEpisodeInBothOrders() {
+        val tiara = MediaFile(
+            id = "hp1",
+            name = "Harry Poter Tiara przydziału.mp4",
+            mimeType = "video/mp4",
+            parentId = "folder-hp",
+            folderPath = "Seriale / Harry Poter",
+            width = 1280,
+            height = 720,
+            durationMs = 2700_000L,
+        )
+        val boy = MediaFile(
+            id = "hp2",
+            name = "Harry Potter s01e01 Chłopiec kóry przeżył.mp4",
+            mimeType = "video/mp4",
+            parentId = "folder-hp",
+            folderPath = "Seriale / Harry Poter",
+            durationMs = 2600_000L,
+        )
+
+        for (input in listOf(listOf(tiara, boy), listOf(boy, tiara))) {
+            val items = MediaParser.buildLibraryItems(input)
+            assertEquals("Expected 1 merged series for order ${input.map { it.id }}", 1, items.size)
+            val series = items.first() as LibrarySeries
+            assertEquals("series:harry-potter", series.id)
+            assertEquals("Harry Potter", series.title)
+            assertEquals("720p", series.resolution)
+            assertEquals(2, series.episodeCount)
+            val eps = series.seasons.single().episodes
+            assertEquals(1, eps[0].episodeNumber)
+            assertEquals("Chłopiec Kóry Przeżył", eps[0].title)
+            assertEquals(2, eps[1].episodeNumber)
+            assertEquals("Tiara Przydziału", eps[1].title)
+        }
+    }
+
+    @Test
+    fun promotesStandaloneSiblingInsideDirectlyConnectedShowFolder() {
+        val tiara = MediaFile(
+            id = "hp1",
+            name = "Harry Poter Tiara przydziału.mp4",
+            mimeType = "video/mp4",
+            parentId = "folder-hp",
+            folderPath = "Harry Poter",
+            width = 1280,
+            height = 720,
+            durationMs = 2700_000L,
+        )
+        val boy = MediaFile(
+            id = "hp2",
+            name = "Harry Potter s01e01 Chłopiec kóry przeżył.mp4",
+            mimeType = "video/mp4",
+            parentId = "folder-hp",
+            folderPath = "Harry Poter",
+            durationMs = 2600_000L,
+        )
+
+        val items = MediaParser.buildLibraryItems(listOf(tiara, boy))
+        assertEquals(1, items.size)
+        val series = items.first() as LibrarySeries
+        assertEquals("series:harry-potter", series.id)
+        assertEquals("Harry Potter", series.title)
+        assertEquals(2, series.episodeCount)
+        assertEquals(0, items.filterIsInstance<LibraryMovie>().size)
+        val eps = series.seasons.single().episodes
+        assertEquals(1, eps[0].episodeNumber)
+        assertEquals(2, eps[1].episodeNumber)
+        assertEquals("Tiara Przydziału", eps[1].title)
+    }
+
+    @Test
+    fun keepsDistinctShowsAndNumberedTitlesSeparate() {
+        val files = listOf(
+            MediaFile(id = "s1", name = "Severance S01E01.mkv", mimeType = "video/x-matroska", parentId = "scifi", folderPath = "Sci-Fi Watchlist"),
+            MediaFile(id = "s2", name = "Silo S01E01.mkv", mimeType = "video/x-matroska", parentId = "scifi", folderPath = "Sci-Fi Watchlist"),
+            MediaFile(id = "s3", name = "Lost S01E01.mkv", mimeType = "video/x-matroska", parentId = "tv", folderPath = "Series / Lost"),
+            MediaFile(id = "s4", name = "Host S01E01.mkv", mimeType = "video/x-matroska", parentId = "tv2", folderPath = "Series / Host"),
+            MediaFile(id = "s5", name = "Mob Psycho 100 S01E01.mkv", mimeType = "video/x-matroska", parentId = "a1", folderPath = "Anime / Mob Psycho 100"),
+            MediaFile(id = "s6", name = "Mob Psycho 200 S01E01.mkv", mimeType = "video/x-matroska", parentId = "a2", folderPath = "Anime / Mob Psycho 200"),
+        )
+        val items = MediaParser.buildLibraryItems(files).filterIsInstance<LibrarySeries>()
+        assertEquals(6, items.size)
+        assertEquals(
+            setOf(
+                "series:severance",
+                "series:silo",
+                "series:lost",
+                "series:host",
+                "series:mob-psycho-100",
+                "series:mob-psycho-200",
+            ),
+            items.map { it.id }.toSet(),
+        )
+    }
+
+    @Test
+    fun preservesPolishWordStartingWithPlBeforeDiacritic() {
+        val movie = MediaFile(
+            id = "pl1",
+            name = "Plątanina.2024.1080p.WEB-DL.PL.mkv",
+            mimeType = "video/x-matroska",
+            folderPath = "Filmy",
+        )
+        val parsed = MediaParser.parseMediaFile(movie)
+        assertFalse(parsed.isEpisode)
+        assertEquals("Plątanina", parsed.cleanTitle)
+        assertEquals(2024, parsed.year)
+        assertEquals("1080p", parsed.resolution)
+    }
 }

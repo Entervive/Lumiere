@@ -19,7 +19,7 @@ import {
 const VIDEO_EXT_RE = /\.(mp4|m4v|mov|webm|mkv|avi|ogv|ts|m2ts)$/i;
 
 const RELEASE_NOISE_RE =
-  /\b(2160p|1440p|1080p|720p|480p|576p|4k|uhd|fhd|hdr10\+?|hdr|dv|dovi|dolby[\s._-]*vision|bluray|blu[\s._-]*ray|bdrip|brrip|remux|web[\s._-]*dl|web[\s._-]*rip|webrip|hdtv|dvdrip|dvdscr|hdrip|hdcam|camrip|x264|x265|h[\s.]?264|h[\s.]?265|hevc|av1|xvid|divx|aac(?:\s*2\.0|\s*5\.1)?|ac3|eac3|ddp?[\s.]?5[\s.]?1|dts[\s._-]*hd|dts|truehd|atmos|flac|mp3|5\.1|7\.1|2\.0|10bit|8bit|proper|repack|internal|real|extended|unrated|theatrical|directors?[\s._-]*cut|imax|dual[\s._-]*audio|multi|subbed|dubbed|pl|eng|en|polish|lektor|napisy|yify|yts|rarbg|joy|ettv|eztv|amzn|nf|dsnp|hmax|atvp|pcok)\b/gi;
+  /(?<![\p{L}\p{N}])(2160p|1440p|1080p|720p|480p|576p|4k|uhd|fhd|hdr10\+?|hdr|dv|dovi|dolby[\s._-]*vision|bluray|blu[\s._-]*ray|bdrip|brrip|remux|web[\s._-]*dl|web[\s._-]*rip|webrip|hdtv|dvdrip|dvdscr|hdrip|hdcam|camrip|x264|x265|h[\s.]?264|h[\s.]?265|hevc|av1|xvid|divx|aac(?:\s*2\.0|\s*5\.1)?|ac3|eac3|ddp?[\s.]?5[\s.]?1|dts[\s._-]*hd|dts|truehd|atmos|flac|mp3|5\.1|7\.1|2\.0|10bit|8bit|proper|repack|internal|real|extended|unrated|theatrical|directors?[\s._-]*cut|imax|dual[\s._-]*audio|multi|subbed|dubbed|pl|eng|en|polish|lektor|napisy|yify|yts|rarbg|joy|ettv|eztv|amzn|nf|dsnp|hmax|atvp|pcok)(?![\p{L}\p{N}])/giu;
 
 const ROMAN_NUMERALS = new Set(['II', 'III', 'IV', 'VI', 'VII', 'VIII', 'IX', 'XI', 'XII']);
 
@@ -261,6 +261,139 @@ function detectSeriesFromPath(pathParts: string[]): {
   };
 }
 
+function normalizeForCompare(input: string): string {
+  return input
+    .replace(/ł/g, 'l')
+    .replace(/Ł/g, 'L')
+    .replace(/ß/g, 'ss')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function levenshtein(a: string, b: string, maxDist = 3): number {
+  if (a === b) return 0;
+  if (Math.abs(a.length - b.length) > maxDist) return maxDist + 1;
+  const prev = new Array<number>(b.length + 1);
+  const curr = new Array<number>(b.length + 1);
+  for (let j = 0; j <= b.length; j += 1) prev[j] = j;
+  for (let i = 1; i <= a.length; i += 1) {
+    curr[0] = i;
+    let rowMin = curr[0];
+    for (let j = 1; j <= b.length; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      if (curr[j] < rowMin) rowMin = curr[j];
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+    for (let j = 0; j <= b.length; j += 1) prev[j] = curr[j];
+  }
+  return prev[b.length];
+}
+
+function extractDigitSignature(normalized: string): string {
+  return (normalized.match(/\d+/g) || []).join('-');
+}
+
+function isFuzzySameSeriesTitle(a: string, b: string, sameFolder: boolean): boolean {
+  const na = normalizeForCompare(a);
+  const nb = normalizeForCompare(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+
+  const ca = na.replace(/\s+/g, '');
+  const cb = nb.replace(/\s+/g, '');
+  if (ca === cb) return true;
+
+  const minLen = Math.min(ca.length, cb.length);
+  const maxLen = Math.max(ca.length, cb.length);
+
+  if (sameFolder) {
+    if (minLen >= 3 && (na.includes(nb) || nb.includes(na))) return true;
+
+    const aInitials = na.split(' ').filter(Boolean).map((w) => w[0]).join('');
+    const bInitials = nb.split(' ').filter(Boolean).map((w) => w[0]).join('');
+    const aCompact = na.replace(/\d+$/g, '').replace(/\s+/g, '');
+    const bCompact = nb.replace(/\d+$/g, '').replace(/\s+/g, '');
+    if (aCompact.length >= 2 && aCompact.length <= 5 && bInitials.includes(aCompact)) return true;
+    if (bCompact.length >= 2 && bCompact.length <= 5 && aInitials.includes(bCompact)) return true;
+
+    if (extractDigitSignature(na) !== extractDigitSignature(nb)) return false;
+    const allowed = maxLen >= 10 ? 2 : 1;
+    if (minLen >= 5 && levenshtein(ca, cb, allowed) <= allowed) return true;
+    return false;
+  }
+
+  if (extractDigitSignature(na) !== extractDigitSignature(nb)) return false;
+  if (ca[0] !== cb[0]) return false;
+  if (minLen >= 7 && levenshtein(ca, cb, 1) <= 1) return true;
+  if (minLen >= 12) {
+    const d = levenshtein(ca, cb, 2);
+    if (d <= 2 && 1 - d / maxLen >= 0.85) return true;
+  }
+  return false;
+}
+
+function getCanonicalSeriesFolderKey(folderPath: string): string | null {
+  const parts = folderPath
+    .split(' / ')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  while (parts.length > 0) {
+    const last = parts[parts.length - 1];
+    if (TV_ROOT_FOLDER_RE.test(last) || isGenericMediaFolder(last)) {
+      return null;
+    }
+    const info = parseFolderInfo(last);
+    if (info && !info.seriesPrefix) {
+      parts.pop();
+      continue;
+    }
+    if (info?.seriesPrefix) {
+      parts[parts.length - 1] = info.seriesPrefix;
+    }
+    break;
+  }
+  if (parts.length === 0) return null;
+  const leafRaw = parts[parts.length - 1];
+  const leaf = stripSeasonAndExtrasSuffix(extractYear(leafRaw).rest || leafRaw);
+  if (!leaf || isGenericMediaFolder(leaf) || TV_ROOT_FOLDER_RE.test(leaf)) return null;
+  return parts
+    .map((p, i) => normalizeForCompare(i === parts.length - 1 ? leaf : p))
+    .filter(Boolean)
+    .join('/');
+}
+
+function stripLeadingSeriesPrefix(
+  rawTitle: string,
+  candidateSeries: Array<string | undefined>
+): string {
+  const cleaned = cleanSeparators(rawTitle);
+  const tokens = cleaned.split(/\s+/).filter(Boolean);
+  for (const series of candidateSeries) {
+    if (!series) continue;
+    const seriesNorm = normalizeForCompare(series);
+    if (!seriesNorm) continue;
+    const k = seriesNorm.split(' ').filter(Boolean).length;
+    if (k > 0 && tokens.length > k) {
+      const prefix = tokens.slice(0, k).join(' ');
+      if (isFuzzySameSeriesTitle(prefix, series, true)) {
+        const rest = tokens
+          .slice(k)
+          .join(' ')
+          .replace(/^[\s\-–—:,.;]+/, '')
+          .trim();
+        if (rest.length >= 2) return rest;
+      }
+    }
+  }
+  return cleaned;
+}
+
+const HAS_EXPLICIT_SE_RE = /S\d{1,2}[\s._-]*E\d{1,3}|\b\d{1,2}x\d{2,3}\b/i;
+
 export function parseMediaFile(file: MediaFile): ParsedMeta {
   const resolution = detectResolution(file.name, file.width, file.height);
   const tags = extractTechnicalTags(file.name);
@@ -279,8 +412,8 @@ export function parseMediaFile(file: MediaFile): ParsedMeta {
     const cleanFile = stripSeasonAndExtrasSuffix(fromFile);
     const cleanFolder = pathInfo.seriesTitle ? stripSeasonAndExtrasSuffix(pathInfo.seriesTitle) : '';
     if (cleanFolder && cleanFile) {
-      const cf = cleanFolder.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-      const fl = cleanFile.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+      const cf = normalizeForCompare(cleanFolder);
+      const fl = normalizeForCompare(cleanFile);
       // Prefer longer canonical folder name when it contains the file's short name (e.g. "Star Trek: Enterprise" over "Enterprise")
       if (cf.includes(fl) && cf.length >= fl.length) {
         return titleCase(cleanFolder);
@@ -297,6 +430,12 @@ export function parseMediaFile(file: MediaFile): ParsedMeta {
         .join('');
       if (flCompact.length >= 2 && flCompact.length <= 5 && folderInitials.includes(flCompact)) {
         return titleCase(cleanFolder);
+      }
+      // Fuzzy typo match (e.g. "Harry Potter" vs folder "Harry Poter")
+      if (isFuzzySameSeriesTitle(cleanFile, cleanFolder, true)) {
+        if (cleanFile.includes(':') && !cleanFolder.includes(':')) return titleCase(cleanFile);
+        if (cleanFolder.includes(':') && !cleanFile.includes(':')) return titleCase(cleanFolder);
+        return titleCase(cleanFile.length >= cleanFolder.length ? cleanFile : cleanFolder);
       }
     }
     return titleCase(cleanFile || cleanFolder || 'Untitled Series');
@@ -316,7 +455,7 @@ export function parseMediaFile(file: MediaFile): ParsedMeta {
   }
 
   // Extras / featurettes / bonus clips (never count as Movies!)
-  const hasExplicitSeasonEp = /S\d{1,2}[\s._-]*E\d{1,3}|\b\d{1,2}x\d{2,3}\b/i.test(withoutExt);
+  const hasExplicitSeasonEp = HAS_EXPLICIT_SE_RE.test(withoutExt);
   if ((pathInfo.inExtrasFolder || fileLooksExtra) && !hasExplicitSeasonEp) {
     // Try extracting series prefix from filename if path didn't provide one
     const fileSeasonPrefixMatch = withoutExt.match(/^(.*?)[\s._-]+(?:season|sezon|s)\s*0*(\d{1,2})\b/i);
@@ -386,11 +525,16 @@ export function parseMediaFile(file: MediaFile): ParsedMeta {
     };
   }
 
-  // Pattern 3: Inside a Season folder (e.g. "My Show / Season 01 / 02 - Pilot.mp4", "02. Pilot.mkv", "102 Pilot.mkv", "Ep 02 Pilot.mkv")
+  const epNumStartRe = /^(?:(?:ep(?:isode)?|odc(?:inek)?)[\s._-]*)?0*(\d{1,3})(?:[\s._\-–—]+)(.*)$/i;
+  const epNumMidRe = /^(?:.*?[\s._-]+)(?:ep(?:isode)?|odc(?:inek)?)[\s._-]*0*(\d{1,3})(?:[\s._\-–—]+)(.*)$/i;
+
+  // Pattern 3: Inside a Season folder (e.g. "My Show / Season 01 / 02 - Pilot.mp4", "02. Pilot.mkv", "102 Pilot.mkv", "Ep 02 Pilot.mkv", "Odc 02 Pilot.mkv")
   if (pathInfo.seasonNumber !== undefined && pathInfo.seriesTitle) {
+    const strippedForEp = stripLeadingSeriesPrefix(stripNoise(withoutExt), [pathInfo.seriesTitle]);
     const epNumMatch =
-      withoutExt.match(/^(?:ep(?:isode)?[\s._-]*)?0*(\d{1,3})(?:[\s._\-–—]+)(.*)$/i) ||
-      withoutExt.match(/^(?:.*?[\s._-]+)(?:ep(?:isode)?[\s._-]*)0*(\d{1,3})(?:[\s._\-–—]+)(.*)$/i);
+      withoutExt.match(epNumStartRe) ||
+      strippedForEp.match(epNumStartRe) ||
+      withoutExt.match(epNumMidRe);
     if (epNumMatch) {
       let episodeNumber = Number(epNumMatch[1]);
       // Handle 3-digit season+episode numbering like "101" inside Season 1
@@ -413,7 +557,8 @@ export function parseMediaFile(file: MediaFile): ParsedMeta {
 
     // No explicit episode number, yet NOT inside an Extras folder and doesn't look like an extra:
     // keep it as an episode inside the series so a show never disappears!
-    const fallbackTitle = stripNoise(withoutExt) || cleanSeparators(withoutExt) || file.name;
+    const fallbackRaw = stripNoise(withoutExt) || cleanSeparators(withoutExt) || file.name;
+    const fallbackTitle = stripLeadingSeriesPrefix(fallbackRaw, [pathInfo.seriesTitle]) || fallbackRaw;
     return {
       cleanTitle: titleCase(fallbackTitle),
       year: pathInfo.year,
@@ -429,10 +574,15 @@ export function parseMediaFile(file: MediaFile): ParsedMeta {
 
   // Pattern 4: Any unnumbered non-extra file living inside a TV/Seriale tree — keep it grouped in the series (never drop it and never count it as a Movie!)
   if (pathInfo.inTvTree && pathInfo.seriesTitle) {
-    const epNumMatch = withoutExt.match(/^(?:ep(?:isode)?[\s._-]*)?0*(\d{1,3})[\s._\-–—]+(.*)$/i);
+    const strippedForEp = stripLeadingSeriesPrefix(stripNoise(withoutExt), [pathInfo.seriesTitle]);
+    const epNumMatch =
+      withoutExt.match(epNumStartRe) ||
+      strippedForEp.match(epNumStartRe) ||
+      withoutExt.match(epNumMidRe);
+    const rawFallback = stripNoise(withoutExt) || cleanSeparators(withoutExt) || file.name;
     const cleanedEpTitle = epNumMatch
       ? stripNoise(epNumMatch[2]) || `Episode ${Number(epNumMatch[1])}`
-      : stripNoise(withoutExt) || cleanSeparators(withoutExt) || file.name;
+      : stripLeadingSeriesPrefix(rawFallback, [pathInfo.seriesTitle]) || rawFallback;
     return {
       cleanTitle: titleCase(cleanedEpTitle),
       year: pathInfo.year,
@@ -460,10 +610,7 @@ export function parseMediaFile(file: MediaFile): ParsedMeta {
 }
 
 function slugify(input: string): string {
-  return input
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
+  return normalizeForCompare(input).replace(/\s+/g, '-');
 }
 
 function inferDimensionsAndGenres(
@@ -539,28 +686,29 @@ export function buildLibraryItems(
   userMetaMap: Record<string, ItemUserMeta>
 ): LibraryItem[] {
   const movies: LibraryMovie[] = [];
-  const seriesBuckets = new Map<
-    string,
-    {
+  interface SeriesBucket {
+    title: string;
+    titleFromExplicit: boolean;
+    seriesFolderKeys: Set<string>;
+    parentIds: Set<string>;
+    year?: number;
+    folderPath: string;
+    resolutionRank: number;
+    resolution: string;
+    tags: Set<string>;
+    episodes: LibraryEpisode[];
+    extras: Array<{
+      id: string;
       title: string;
-      year?: number;
-      folderPath: string;
-      resolutionRank: number;
+      file: MediaFile;
+      durationSec: number;
       resolution: string;
-      tags: Set<string>;
-      episodes: LibraryEpisode[];
-      extras: Array<{
-        id: string;
-        title: string;
-        file: MediaFile;
-        durationSec: number;
-        resolution: string;
-        seasonNumber?: number;
-      }>;
-      latestModified: number;
-      thumbFileId: string;
-    }
-  >();
+      seasonNumber?: number;
+    }>;
+    latestModified: number;
+    thumbFileId: string;
+  }
+  const seriesBuckets: SeriesBucket[] = [];
 
   const resRank: Record<string, number> = {
     '': 0,
@@ -571,13 +719,34 @@ export function buildLibraryItems(
     '4K': 5,
   };
 
-  // Helper to ensure series bucket exists and match by normalized slug or shared abbreviation (e.g. "ds9" -> existing DS9 bucket)
-  const ensureSeriesBucket = (title: string, file: MediaFile, modMs: number, resolution: string, tags: string[], year?: number) => {
+  // Match series by exact slug, same-folder fuzzy match (handles typos like "Harry Poter" vs "Harry Potter"), or strict cross-folder fuzzy match
+  const ensureSeriesBucket = (
+    title: string,
+    file: MediaFile,
+    modMs: number,
+    resolution: string,
+    tags: string[],
+    year: number | undefined,
+    fromExplicit: boolean
+  ) => {
     const slug = slugify(title) || slugify(file.parentId);
-    let bucket = seriesBuckets.get(slug);
+    const folderKey = getCanonicalSeriesFolderKey(file.folderPath);
+
+    let bucket =
+      seriesBuckets.find((b) => (slugify(b.title) || slugify(b.thumbFileId)) === slug) ||
+      (folderKey
+        ? seriesBuckets.find(
+            (b) => b.seriesFolderKeys.has(folderKey) && isFuzzySameSeriesTitle(title, b.title, true)
+          )
+        : undefined) ||
+      seriesBuckets.find((b) => isFuzzySameSeriesTitle(title, b.title, false));
+
     if (!bucket) {
       bucket = {
         title,
+        titleFromExplicit: fromExplicit,
+        seriesFolderKeys: new Set(folderKey ? [folderKey] : []),
+        parentIds: new Set(file.parentId && file.parentId !== 'root' ? [file.parentId] : []),
         year,
         folderPath: file.folderPath,
         resolutionRank: resRank[resolution] || 0,
@@ -588,10 +757,22 @@ export function buildLibraryItems(
         latestModified: modMs,
         thumbFileId: file.id,
       };
-      seriesBuckets.set(slug, bucket);
+      seriesBuckets.push(bucket);
     } else {
-      // Prefer canonical title with punctuation (e.g. "Star Trek: Enterprise" over "Star Trek Enterprise")
+      if (folderKey) bucket.seriesFolderKeys.add(folderKey);
+      if (file.parentId && file.parentId !== 'root') bucket.parentIds.add(file.parentId);
+      // Prefer canonical title with punctuation or explicit SxxExx source over folder/typo fallback
       if (title.includes(':') && !bucket.title.includes(':')) {
+        bucket.title = title;
+        if (fromExplicit) bucket.titleFromExplicit = true;
+      } else if (fromExplicit && !bucket.titleFromExplicit && title.length >= bucket.title.length - 1) {
+        bucket.title = title;
+        bucket.titleFromExplicit = true;
+      } else if (
+        fromExplicit === bucket.titleFromExplicit &&
+        title.length > bucket.title.length &&
+        isFuzzySameSeriesTitle(title, bucket.title, true)
+      ) {
         bucket.title = title;
       }
       if (!bucket.year && year) bucket.year = year;
@@ -614,6 +795,13 @@ export function buildLibraryItems(
     modMs: number;
   }> = [];
 
+  const pendingStandalone: Array<{
+    file: MediaFile;
+    parsed: ParsedMeta;
+    durationSec: number;
+    modMs: number;
+  }> = [];
+
   for (const file of files) {
     const parsed = parseMediaFile(file);
     const durationSec = file.durationMs > 0 ? Math.round(file.durationMs / 1000) : 0;
@@ -630,6 +818,7 @@ export function buildLibraryItems(
     if (parsed.isEpisode && parsed.seriesTitle) {
       const seasonNumber = parsed.seasonNumber ?? 1;
       const episodeNumber = parsed.episodeNumber ?? 1;
+      const fromExplicit = HAS_EXPLICIT_SE_RE.test(file.name.replace(VIDEO_EXT_RE, ''));
       const episode: LibraryEpisode = {
         id: file.id,
         title: parsed.episodeTitle || `Episode ${episodeNumber}`,
@@ -645,48 +834,117 @@ export function buildLibraryItems(
         modMs,
         parsed.resolution,
         parsed.tags,
-        parsed.year
+        parsed.year,
+        fromExplicit
       );
       bucket.episodes.push(episode);
     } else {
-      const itemId = `movie:${file.id}`;
-      const override = userMetaMap[itemId];
-      const inferred = inferDimensionsAndGenres(parsed.cleanTitle, file.folderPath, durationSec, false);
-      const hasUserDims = Boolean(
-        override?.dimensions &&
-          (override.dimensions.pace || override.dimensions.mood || override.dimensions.complexity)
-      );
-
-      movies.push({
-        id: itemId,
-        kind: 'movie',
-        title: override?.title || parsed.cleanTitle,
-        year: override?.year ?? parsed.year,
-        resolution: parsed.resolution,
-        tags: parsed.tags,
-        folderPath: file.folderPath,
-        file,
-        durationSec,
-        addedAt: modMs,
-        dimensions: hasUserDims ? override!.dimensions! : inferred.dimensions,
-        genres: override?.genres?.length ? override.genres : inferred.genres,
-        overview: override?.overview || '',
-        directorNote: override?.directorNote || '',
-        inferredDimensions: !override?.manuallyTagged,
-        primaryFileId: file.id,
-      });
+      pendingStandalone.push({ file, parsed, durationSec, modMs });
     }
+  }
+
+  // Pass 2: promote standalone sibling files living inside a show's own folder (e.g. directly connected "Harry Poter" folder without "Seriale" parent)
+  for (const entry of pendingStandalone) {
+    const { file, parsed, durationSec, modMs } = entry;
+    const folderKey = getCanonicalSeriesFolderKey(file.folderPath);
+    const matchingBuckets = folderKey
+      ? seriesBuckets.filter(
+          (b) =>
+            b.seriesFolderKeys.has(folderKey) ||
+            (file.parentId && file.parentId !== 'root' && b.parentIds.has(file.parentId))
+        )
+      : [];
+
+    if (matchingBuckets.length === 1) {
+      const bucket = matchingBuckets[0];
+      const folderLeaf = folderKey ? folderKey.split('/').pop() || '' : '';
+      const strippedTitle = stripLeadingSeriesPrefix(parsed.cleanTitle, [bucket.title, folderLeaf]);
+      const prefixMatched = strippedTitle !== cleanSeparators(parsed.cleanTitle);
+      if (isFuzzySameSeriesTitle(folderLeaf, bucket.title, true) || prefixMatched) {
+        const pathParts = file.folderPath
+          .split(' / ')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const pathInfo = detectSeriesFromPath(pathParts);
+        const epTitle = titleCase(strippedTitle || parsed.cleanTitle);
+        bucket.episodes.push({
+          id: file.id,
+          title: epTitle,
+          seasonNumber: pathInfo.seasonNumber ?? 1,
+          episodeNumber: 0,
+          file,
+          parsed: {
+            ...parsed,
+            cleanTitle: epTitle,
+            isEpisode: true,
+            seriesTitle: bucket.title,
+            seasonNumber: pathInfo.seasonNumber ?? 1,
+            episodeNumber: 0,
+            episodeTitle: epTitle,
+          },
+          durationSec,
+        });
+        const r = resRank[parsed.resolution] || 0;
+        if (r > bucket.resolutionRank) {
+          bucket.resolutionRank = r;
+          bucket.resolution = parsed.resolution;
+        }
+        parsed.tags.forEach((t) => bucket.tags.add(t));
+        if (modMs > bucket.latestModified) bucket.latestModified = modMs;
+        if (file.hasThumbnail) bucket.thumbFileId = file.id;
+        continue;
+      }
+    }
+
+    const itemId = `movie:${file.id}`;
+    const override = userMetaMap[itemId];
+    const inferred = inferDimensionsAndGenres(parsed.cleanTitle, file.folderPath, durationSec, false);
+    const hasUserDims = Boolean(
+      override?.dimensions &&
+        (override.dimensions.pace || override.dimensions.mood || override.dimensions.complexity)
+    );
+
+    movies.push({
+      id: itemId,
+      kind: 'movie',
+      title: override?.title || parsed.cleanTitle,
+      year: override?.year ?? parsed.year,
+      resolution: parsed.resolution,
+      tags: parsed.tags,
+      folderPath: file.folderPath,
+      file,
+      durationSec,
+      addedAt: modMs,
+      dimensions: hasUserDims ? override!.dimensions! : inferred.dimensions,
+      genres: override?.genres?.length ? override.genres : inferred.genres,
+      overview: override?.overview || '',
+      directorNote: override?.directorNote || '',
+      inferredDimensions: !override?.manuallyTagged,
+      primaryFileId: file.id,
+    });
   }
 
   // Attach extras to their matching series bucket (never pollute the Movies list!)
   for (const extra of pendingExtras) {
     if (!extra.parsed.seriesTitle) continue;
     const extraSlug = slugify(extra.parsed.seriesTitle);
-    let targetBucket = seriesBuckets.get(extraSlug);
+    const extraFolderKey = getCanonicalSeriesFolderKey(extra.file.folderPath);
+    let targetBucket =
+      seriesBuckets.find((b) => slugify(b.title) === extraSlug) ||
+      (extraFolderKey
+        ? seriesBuckets.find(
+            (b) =>
+              b.seriesFolderKeys.has(extraFolderKey) &&
+              isFuzzySameSeriesTitle(extra.parsed.seriesTitle!, b.title, true)
+          )
+        : undefined) ||
+      seriesBuckets.find((b) => isFuzzySameSeriesTitle(extra.parsed.seriesTitle!, b.title, true));
+
     if (!targetBucket) {
       // Match acronym or partial series folder (e.g. "star-trek-ds9" -> "star-trek-deep-space-nine")
       const extraTokens = extraSlug.split('-').filter((t) => t.length >= 2);
-      for (const [bSlug, b] of seriesBuckets.entries()) {
+      for (const b of seriesBuckets) {
+        const bSlug = slugify(b.title);
         if (bSlug.includes(extraSlug) || extraSlug.includes(bSlug)) {
           targetBucket = b;
           break;
@@ -720,7 +978,8 @@ export function buildLibraryItems(
   }
 
   const seriesList: LibrarySeries[] = [];
-  for (const [slug, bucket] of seriesBuckets.entries()) {
+  const usedSlugs = new Set<string>();
+  for (const bucket of seriesBuckets) {
     if (bucket.episodes.length === 0 && bucket.extras.length === 0) continue;
     const seasonMap = new Map<number, LibraryEpisode[]>();
     for (const ep of bucket.episodes) {
@@ -739,12 +998,25 @@ export function buildLibraryItems(
           if (b.episodeNumber > 0 && a.episodeNumber === 0) return 1;
           return a.file.name.localeCompare(b.file.name, undefined, { numeric: true });
         });
-        // Fill sequential episode numbers for any unnumbered episodes (episodeNumber === 0)
-        const normalized = sorted.map((ep, idx) =>
-          ep.episodeNumber > 0 ? ep : { ...ep, episodeNumber: idx + 1 }
-        );
+        // Assign strictly increasing non-colliding numbers for any unnumbered episodes (episodeNumber === 0)
+        let nextNum = sorted.reduce((max, ep) => (ep.episodeNumber > max ? ep.episodeNumber : max), 0) + 1;
+        const normalized = sorted.map((ep) => {
+          if (ep.episodeNumber > 0) return ep;
+          const assigned = nextNum;
+          nextNum += 1;
+          return { ...ep, episodeNumber: assigned };
+        });
         return { seasonNumber, episodes: normalized };
       });
+
+    const baseSlug = slugify(bucket.title) || slugify(bucket.thumbFileId) || 'series';
+    let slug = baseSlug;
+    let suffix = 2;
+    while (usedSlugs.has(slug)) {
+      slug = `${baseSlug}-${suffix}`;
+      suffix += 1;
+    }
+    usedSlugs.add(slug);
 
     const itemId = `series:${slug}`;
     const override = userMetaMap[itemId];

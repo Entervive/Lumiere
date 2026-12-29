@@ -12,7 +12,7 @@ object MediaParser {
     private val VIDEO_EXT_RE = Regex("""\.(mp4|m4v|mov|webm|mkv|avi|ogv|ts|m2ts)$""", RegexOption.IGNORE_CASE)
 
     private val RELEASE_NOISE_RE = Regex(
-        """\b(2160p|1440p|1080p|720p|480p|576p|4k|uhd|fhd|hdr10\+?|hdr|dv|dovi|dolby[\s._-]*vision|bluray|blu[\s._-]*ray|bdrip|brrip|remux|web[\s._-]*dl|web[\s._-]*rip|webrip|hdtv|dvdrip|dvdscr|hdrip|hdcam|camrip|x264|x265|h[\s.]?264|h[\s.]?265|hevc|av1|xvid|divx|aac(?:\s*2\.0|\s*5\.1)?|ac3|eac3|ddp?[\s.]?5[\s.]?1|dts[\s._-]*hd|dts|truehd|atmos|flac|mp3|5\.1|7\.1|2\.0|10bit|8bit|proper|repack|internal|real|extended|unrated|theatrical|directors?[\s._-]*cut|imax|dual[\s._-]*audio|multi|subbed|dubbed|pl|eng|en|polish|lektor|napisy|yify|yts|rarbg|joy|ettv|eztv|amzn|nf|dsnp|hmax|atvp|pcok)\b""",
+        """(?<![\p{L}\p{N}])(2160p|1440p|1080p|720p|480p|576p|4k|uhd|fhd|hdr10\+?|hdr|dv|dovi|dolby[\s._-]*vision|bluray|blu[\s._-]*ray|bdrip|brrip|remux|web[\s._-]*dl|web[\s._-]*rip|webrip|hdtv|dvdrip|dvdscr|hdrip|hdcam|camrip|x264|x265|h[\s.]?264|h[\s.]?265|hevc|av1|xvid|divx|aac(?:\s*2\.0|\s*5\.1)?|ac3|eac3|ddp?[\s.]?5[\s.]?1|dts[\s._-]*hd|dts|truehd|atmos|flac|mp3|5\.1|7\.1|2\.0|10bit|8bit|proper|repack|internal|real|extended|unrated|theatrical|directors?[\s._-]*cut|imax|dual[\s._-]*audio|multi|subbed|dubbed|pl|eng|en|polish|lektor|napisy|yify|yts|rarbg|joy|ettv|eztv|amzn|nf|dsnp|hmax|atvp|pcok)(?![\p{L}\p{N}])""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -251,6 +251,131 @@ object MediaParser {
         return PathInfo(seriesTitle, seasonNumber, inTvTree, inExtrasFolder, year)
     }
 
+    private fun normalizeForCompare(input: String): String {
+        val mapped = input
+            .replace('ł', 'l')
+            .replace('Ł', 'L')
+            .replace("ß", "ss")
+        val decomposed = java.text.Normalizer.normalize(mapped, java.text.Normalizer.Form.NFD)
+        return decomposed
+            .replace(Regex("""[\u0300-\u036f]+"""), "")
+            .lowercase(Locale.US)
+            .replace(Regex("""[^a-z0-9]+"""), " ")
+            .trim()
+    }
+
+    private fun levenshtein(a: String, b: String, maxDist: Int = 3): Int {
+        if (a == b) return 0
+        if (kotlin.math.abs(a.length - b.length) > maxDist) return maxDist + 1
+        val prev = IntArray(b.length + 1) { it }
+        val curr = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            curr[0] = i
+            var rowMin = curr[0]
+            for (j in 1..b.length) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                curr[j] = minOf(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+                if (curr[j] < rowMin) rowMin = curr[j]
+            }
+            if (rowMin > maxDist) return maxDist + 1
+            curr.copyInto(prev)
+        }
+        return prev[b.length]
+    }
+
+    private fun extractDigitSignature(normalized: String): String =
+        Regex("""\d+""").findAll(normalized).joinToString("-") { it.value }
+
+    private fun isFuzzySameSeriesTitle(a: String, b: String, sameFolder: Boolean): Boolean {
+        val na = normalizeForCompare(a)
+        val nb = normalizeForCompare(b)
+        if (na.isEmpty() || nb.isEmpty()) return false
+        if (na == nb) return true
+
+        val ca = na.replace(Regex("""\s+"""), "")
+        val cb = nb.replace(Regex("""\s+"""), "")
+        if (ca == cb) return true
+
+        val minLen = minOf(ca.length, cb.length)
+        val maxLen = maxOf(ca.length, cb.length)
+
+        if (sameFolder) {
+            if (minLen >= 3 && (na.contains(nb) || nb.contains(na))) return true
+
+            val aInitials = na.split(" ").filter { it.isNotEmpty() }.joinToString("") { it.take(1) }
+            val bInitials = nb.split(" ").filter { it.isNotEmpty() }.joinToString("") { it.take(1) }
+            val aCompact = na.replace(Regex("""\d+$"""), "").replace(Regex("""\s+"""), "")
+            val bCompact = nb.replace(Regex("""\d+$"""), "").replace(Regex("""\s+"""), "")
+            if (aCompact.length in 2..5 && bInitials.contains(aCompact)) return true
+            if (bCompact.length in 2..5 && aInitials.contains(bCompact)) return true
+
+            if (extractDigitSignature(na) != extractDigitSignature(nb)) return false
+            val allowed = if (maxLen >= 10) 2 else 1
+            if (minLen >= 5 && levenshtein(ca, cb, allowed) <= allowed) return true
+            return false
+        }
+
+        if (extractDigitSignature(na) != extractDigitSignature(nb)) return false
+        if (ca[0] != cb[0]) return false
+        if (minLen >= 7 && levenshtein(ca, cb, 1) <= 1) return true
+        if (minLen >= 12) {
+            val d = levenshtein(ca, cb, 2)
+            if (d <= 2 && 1.0 - d.toDouble() / maxLen >= 0.85) return true
+        }
+        return false
+    }
+
+    private fun getCanonicalSeriesFolderKey(folderPath: String): String? {
+        val parts = folderPath.split(" / ").map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
+        while (parts.isNotEmpty()) {
+            val last = parts.last()
+            if (TV_ROOT_FOLDER_RE.matches(last) || GENERIC_FOLDER_RE.matches(last)) {
+                return null
+            }
+            val info = parseFolderInfo(last)
+            if (info != null && info.seriesPrefix == null) {
+                parts.removeAt(parts.lastIndex)
+                continue
+            }
+            if (info?.seriesPrefix != null) {
+                parts[parts.lastIndex] = info.seriesPrefix
+            }
+            break
+        }
+        if (parts.isEmpty()) return null
+        val leafRaw = parts.last()
+        val (_, rest) = extractYear(leafRaw)
+        val leaf = stripSeasonAndExtrasSuffix(rest.ifBlank { leafRaw })
+        if (leaf.isEmpty() || GENERIC_FOLDER_RE.matches(leaf) || TV_ROOT_FOLDER_RE.matches(leaf)) return null
+        return parts.mapIndexed { idx, p ->
+            normalizeForCompare(if (idx == parts.lastIndex) leaf else p)
+        }.filter { it.isNotEmpty() }.joinToString("/")
+    }
+
+    private fun stripLeadingSeriesPrefix(
+        rawTitle: String,
+        candidateSeries: List<String?>,
+    ): String {
+        val cleaned = cleanSeparators(rawTitle)
+        val tokens = cleaned.split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        for (series in candidateSeries) {
+            if (series.isNullOrBlank()) continue
+            val seriesNorm = normalizeForCompare(series)
+            if (seriesNorm.isEmpty()) continue
+            val k = seriesNorm.split(" ").count { it.isNotEmpty() }
+            if (k > 0 && tokens.size > k) {
+                val prefix = tokens.take(k).joinToString(" ")
+                if (isFuzzySameSeriesTitle(prefix, series, sameFolder = true)) {
+                    val rest = tokens.drop(k).joinToString(" ")
+                        .replace(Regex("""^[\s\-–—:,.;]+"""), "")
+                        .trim()
+                    if (rest.length >= 2) return rest
+                }
+            }
+        }
+        return cleaned
+    }
+
     fun parseMediaFile(file: MediaFile): ParsedMeta {
         val resolution = detectResolution(file.name, file.width, file.height)
         val tags = extractTechnicalTags(file.name)
@@ -264,14 +389,19 @@ object MediaParser {
             val cleanFile = stripSeasonAndExtrasSuffix(fromFile)
             val cleanFolder = pathInfo.seriesTitle?.let { stripSeasonAndExtrasSuffix(it) }.orEmpty()
             if (cleanFolder.isNotEmpty() && cleanFile.isNotEmpty()) {
-                val cf = cleanFolder.lowercase(Locale.US).replace(Regex("""[^a-z0-9]+"""), " ").trim()
-                val fl = cleanFile.lowercase(Locale.US).replace(Regex("""[^a-z0-9]+"""), " ").trim()
+                val cf = normalizeForCompare(cleanFolder)
+                val fl = normalizeForCompare(cleanFile)
                 if (cf.contains(fl) && cf.length >= fl.length) return titleCase(cleanFolder)
                 if (fl.contains(cf) && fl.length > cf.length) return titleCase(cleanFile)
                 val flCompact = fl.replace(Regex("""\d+$"""), "").replace(Regex("""\s+"""), "")
                 val initials = cf.split(" ").filter { it.isNotEmpty() }.joinToString("") { it.take(1) }
                 if (flCompact.length in 2..5 && initials.contains(flCompact)) {
                     return titleCase(cleanFolder)
+                }
+                if (isFuzzySameSeriesTitle(cleanFile, cleanFolder, sameFolder = true)) {
+                    if (cleanFile.contains(':') && !cleanFolder.contains(':')) return titleCase(cleanFile)
+                    if (cleanFolder.contains(':') && !cleanFile.contains(':')) return titleCase(cleanFolder)
+                    return titleCase(if (cleanFile.length >= cleanFolder.length) cleanFile else cleanFolder)
                 }
             }
             return titleCase(cleanFile.ifEmpty { cleanFolder.ifEmpty { "Untitled Series" } })
@@ -350,9 +480,14 @@ object MediaParser {
             )
         }
 
+        val epNumStartRe = Regex("""^(?:(?:ep(?:isode)?|odc(?:inek)?)[\s._-]*)?0*(\d{1,3})[\s._\-–—]+(.*)$""", RegexOption.IGNORE_CASE)
+        val epNumMidRe = Regex("""^(?:.*?[\s._-]+)(?:ep(?:isode)?|odc(?:inek)?)[\s._-]*0*(\d{1,3})[\s._\-–—]+(.*)$""", RegexOption.IGNORE_CASE)
+
         if (pathInfo.seasonNumber != null && pathInfo.seriesTitle != null) {
-            val epNumMatch = Regex("""^(?:ep(?:isode)?[\s._-]*)?0*(\d{1,3})[\s._\-–—]+(.*)$""", RegexOption.IGNORE_CASE).matchEntire(withoutExt)
-                ?: Regex("""^(?:.*?[\s._-]+)(?:ep(?:isode)?[\s._-]*)0*(\d{1,3})[\s._\-–—]+(.*)$""", RegexOption.IGNORE_CASE).matchEntire(withoutExt)
+            val strippedForEp = stripLeadingSeriesPrefix(stripNoise(withoutExt), listOf(pathInfo.seriesTitle))
+            val epNumMatch = epNumStartRe.matchEntire(withoutExt)
+                ?: epNumStartRe.matchEntire(strippedForEp)
+                ?: epNumMidRe.matchEntire(withoutExt)
             if (epNumMatch != null) {
                 var epNum = epNumMatch.groupValues[1].toIntOrNull() ?: 0
                 if (epNum >= 100 && epNum / 100 == pathInfo.seasonNumber) {
@@ -372,7 +507,8 @@ object MediaParser {
                     episodeTitle = epTitle,
                 )
             }
-            val fallbackTitle = titleCase(stripNoise(withoutExt).ifEmpty { cleanSeparators(withoutExt).ifEmpty { file.name } })
+            val rawFallback = stripNoise(withoutExt).ifEmpty { cleanSeparators(withoutExt).ifEmpty { file.name } }
+            val fallbackTitle = titleCase(stripLeadingSeriesPrefix(rawFallback, listOf(pathInfo.seriesTitle)).ifEmpty { rawFallback })
             return ParsedMeta(
                 cleanTitle = fallbackTitle,
                 year = pathInfo.year,
@@ -387,12 +523,16 @@ object MediaParser {
         }
 
         if (pathInfo.inTvTree && pathInfo.seriesTitle != null) {
-            val epNumMatch = Regex("""^(?:ep(?:isode)?[\s._-]*)?0*(\d{1,3})[\s._\-–—]+(.*)$""", RegexOption.IGNORE_CASE).matchEntire(withoutExt)
+            val strippedForEp = stripLeadingSeriesPrefix(stripNoise(withoutExt), listOf(pathInfo.seriesTitle))
+            val epNumMatch = epNumStartRe.matchEntire(withoutExt)
+                ?: epNumStartRe.matchEntire(strippedForEp)
+                ?: epNumMidRe.matchEntire(withoutExt)
+            val rawFallback = stripNoise(withoutExt).ifEmpty { cleanSeparators(withoutExt).ifEmpty { file.name } }
             val epTitle = titleCase(
                 if (epNumMatch != null) {
                     stripNoise(epNumMatch.groupValues[2]).ifEmpty { "Episode ${epNumMatch.groupValues[1].toInt()}" }
                 } else {
-                    stripNoise(withoutExt).ifEmpty { cleanSeparators(withoutExt).ifEmpty { file.name } }
+                    stripLeadingSeriesPrefix(rawFallback, listOf(pathInfo.seriesTitle)).ifEmpty { rawFallback }
                 },
             )
             return ParsedMeta(
@@ -420,9 +560,7 @@ object MediaParser {
     }
 
     fun slugify(input: String): String =
-        input.lowercase(Locale.US)
-            .replace(Regex("""[^a-z0-9]+"""), "-")
-            .trim('-')
+        normalizeForCompare(input).replace(Regex("""\s+"""), "-")
 
     private fun inferDimensionsAndGenres(
         title: String,
@@ -491,6 +629,9 @@ object MediaParser {
 
     private data class SeriesBucket(
         var title: String,
+        var titleFromExplicit: Boolean = false,
+        val seriesFolderKeys: MutableSet<String> = mutableSetOf(),
+        val parentIds: MutableSet<String> = mutableSetOf(),
         var year: Int? = null,
         val folderPath: String,
         var resolutionRank: Int = 0,
@@ -513,9 +654,11 @@ object MediaParser {
         userMetaMap: Map<String, ItemUserMeta> = emptyMap(),
     ): List<LibraryItem> {
         val movies = mutableListOf<LibraryMovie>()
-        val buckets = linkedMapOf<String, SeriesBucket>()
+        val buckets = mutableListOf<SeriesBucket>()
         val pendingExtras = mutableListOf<Triple<MediaFile, ParsedMeta, Int>>()
+        val pendingStandalone = mutableListOf<Triple<MediaFile, ParsedMeta, Pair<Int, Long>>>()
 
+        // Match series by exact slug, same-folder fuzzy match (handles typos like "Harry Poter" vs "Harry Potter"), or strict cross-folder fuzzy match
         fun ensureBucket(
             title: String,
             file: MediaFile,
@@ -523,12 +666,21 @@ object MediaParser {
             resolution: String,
             tags: List<String>,
             year: Int?,
+            fromExplicit: Boolean,
         ): SeriesBucket {
             val slug = slugify(title).ifEmpty { slugify(file.parentId) }
-            val existing = buckets[slug]
+            val folderKey = getCanonicalSeriesFolderKey(file.folderPath)
+            val existing = buckets.firstOrNull { slugify(it.title).ifEmpty { slugify(it.thumbFileId) } == slug }
+                ?: folderKey?.let { fk ->
+                    buckets.firstOrNull { fk in it.seriesFolderKeys && isFuzzySameSeriesTitle(title, it.title, sameFolder = true) }
+                }
+                ?: buckets.firstOrNull { isFuzzySameSeriesTitle(title, it.title, sameFolder = false) }
             if (existing == null) {
                 return SeriesBucket(
                     title = title,
+                    titleFromExplicit = fromExplicit,
+                    seriesFolderKeys = if (folderKey != null) mutableSetOf(folderKey) else mutableSetOf(),
+                    parentIds = if (file.parentId.isNotEmpty() && file.parentId != "root") mutableSetOf(file.parentId) else mutableSetOf(),
                     year = year,
                     folderPath = file.folderPath,
                     resolutionRank = RESOLUTION_RANK[resolution] ?: 0,
@@ -536,9 +688,26 @@ object MediaParser {
                     tags = tags.toMutableSet(),
                     latestModified = modMs,
                     thumbFileId = file.id,
-                ).also { buckets[slug] = it }
+                ).also { buckets.add(it) }
             }
-            if (title.contains(":") && !existing.title.contains(":")) existing.title = title
+            if (folderKey != null) existing.seriesFolderKeys.add(folderKey)
+            if (file.parentId.isNotEmpty() && file.parentId != "root") existing.parentIds.add(file.parentId)
+            // Prefer canonical title with punctuation or explicit SxxExx source over folder/typo fallback
+            when {
+                title.contains(":") && !existing.title.contains(":") -> {
+                    existing.title = title
+                    if (fromExplicit) existing.titleFromExplicit = true
+                }
+                fromExplicit && !existing.titleFromExplicit && title.length >= existing.title.length - 1 -> {
+                    existing.title = title
+                    existing.titleFromExplicit = true
+                }
+                fromExplicit == existing.titleFromExplicit &&
+                    title.length > existing.title.length &&
+                    isFuzzySameSeriesTitle(title, existing.title, sameFolder = true) -> {
+                    existing.title = title
+                }
+            }
             if (existing.year == null && year != null) existing.year = year
             val rank = RESOLUTION_RANK[resolution] ?: 0
             if (rank > existing.resolutionRank) {
@@ -564,6 +733,7 @@ object MediaParser {
             if (parsed.isEpisode && parsed.seriesTitle != null) {
                 val seasonNum = parsed.seasonNumber ?: 1
                 val epNum = parsed.episodeNumber ?: 1
+                val fromExplicit = HAS_EXPLICIT_SE_RE.containsMatchIn(file.name.replace(VIDEO_EXT_RE, ""))
                 val bucket = ensureBucket(
                     parsed.seriesTitle,
                     file,
@@ -571,6 +741,7 @@ object MediaParser {
                     parsed.resolution,
                     parsed.tags,
                     parsed.year,
+                    fromExplicit,
                 )
                 bucket.episodes += LibraryEpisode(
                     id = file.id,
@@ -582,39 +753,99 @@ object MediaParser {
                     durationSec = durationSec,
                 )
             } else {
-                val itemId = "movie:${file.id}"
-                val override = userMetaMap[itemId]
-                val (inferredDims, inferredGenres) = inferDimensionsAndGenres(parsed.cleanTitle, file.folderPath, durationSec, false)
-                val hasUserDims = override?.dimensions?.let { it.pace != null || it.mood != null || it.complexity != null } == true
-                movies += LibraryMovie(
-                    id = itemId,
-                    title = override?.title ?: parsed.cleanTitle,
-                    year = override?.year ?: parsed.year,
-                    resolution = parsed.resolution,
-                    tags = parsed.tags,
-                    folderPath = file.folderPath,
-                    file = file,
-                    durationSec = durationSec,
-                    addedAt = modMs,
-                    dimensions = if (hasUserDims) override!!.dimensions!! else inferredDims,
-                    genres = override?.genres?.takeIf { it.isNotEmpty() } ?: inferredGenres,
-                    overview = override?.overview.orEmpty(),
-                    directorNote = override?.directorNote.orEmpty(),
-                    inferredDimensions = override?.manuallyTagged != true,
-                    primaryFileId = file.id,
-                )
+                pendingStandalone += Triple(file, parsed, durationSec to modMs)
             }
+        }
+
+        // Pass 2: promote standalone sibling files living inside a show's own folder (e.g. directly connected "Harry Poter" folder without "Seriale" parent)
+        for ((file, parsed, timing) in pendingStandalone) {
+            val (durationSec, modMs) = timing
+            val folderKey = getCanonicalSeriesFolderKey(file.folderPath)
+            val matchingBuckets = if (folderKey != null) {
+                buckets.filter { b ->
+                    folderKey in b.seriesFolderKeys ||
+                        (file.parentId.isNotEmpty() && file.parentId != "root" && file.parentId in b.parentIds)
+                }
+            } else {
+                emptyList()
+            }
+
+            if (matchingBuckets.size == 1) {
+                val bucket = matchingBuckets.first()
+                val folderLeaf = folderKey?.substringAfterLast('/').orEmpty()
+                val strippedTitle = stripLeadingSeriesPrefix(parsed.cleanTitle, listOf(bucket.title, folderLeaf))
+                val prefixMatched = strippedTitle != cleanSeparators(parsed.cleanTitle)
+                if (isFuzzySameSeriesTitle(folderLeaf, bucket.title, sameFolder = true) || prefixMatched) {
+                    val pathParts = file.folderPath.split(" / ").map { it.trim() }.filter { it.isNotEmpty() }
+                    val pathInfo = detectSeriesFromPath(pathParts)
+                    val epTitle = titleCase(strippedTitle.ifEmpty { parsed.cleanTitle })
+                    val seasonNum = pathInfo.seasonNumber ?: 1
+                    bucket.episodes += LibraryEpisode(
+                        id = file.id,
+                        title = epTitle,
+                        seasonNumber = seasonNum,
+                        episodeNumber = 0,
+                        file = file,
+                        parsed = parsed.copy(
+                            cleanTitle = epTitle,
+                            isEpisode = true,
+                            seriesTitle = bucket.title,
+                            seasonNumber = seasonNum,
+                            episodeNumber = 0,
+                            episodeTitle = epTitle,
+                        ),
+                        durationSec = durationSec,
+                    )
+                    val rank = RESOLUTION_RANK[parsed.resolution] ?: 0
+                    if (rank > bucket.resolutionRank) {
+                        bucket.resolutionRank = rank
+                        bucket.resolution = parsed.resolution
+                    }
+                    bucket.tags.addAll(parsed.tags)
+                    if (modMs > bucket.latestModified) bucket.latestModified = modMs
+                    if (file.hasThumbnail) bucket.thumbFileId = file.id
+                    continue
+                }
+            }
+
+            val itemId = "movie:${file.id}"
+            val override = userMetaMap[itemId]
+            val (inferredDims, inferredGenres) = inferDimensionsAndGenres(parsed.cleanTitle, file.folderPath, durationSec, false)
+            val hasUserDims = override?.dimensions?.let { it.pace != null || it.mood != null || it.complexity != null } == true
+            movies += LibraryMovie(
+                id = itemId,
+                title = override?.title ?: parsed.cleanTitle,
+                year = override?.year ?: parsed.year,
+                resolution = parsed.resolution,
+                tags = parsed.tags,
+                folderPath = file.folderPath,
+                file = file,
+                durationSec = durationSec,
+                addedAt = modMs,
+                dimensions = if (hasUserDims) override!!.dimensions!! else inferredDims,
+                genres = override?.genres?.takeIf { it.isNotEmpty() } ?: inferredGenres,
+                overview = override?.overview.orEmpty(),
+                directorNote = override?.directorNote.orEmpty(),
+                inferredDimensions = override?.manuallyTagged != true,
+                primaryFileId = file.id,
+            )
         }
 
         // Attach extras to matching series buckets (never pollute Movies)
         for ((file, parsed, durationSec) in pendingExtras) {
             val seriesTitle = parsed.seriesTitle ?: continue
             val extraSlug = slugify(seriesTitle)
-            var target = buckets[extraSlug]
-            if (target == null) {
+            val extraFolderKey = getCanonicalSeriesFolderKey(file.folderPath)
+            var target = buckets.firstOrNull { slugify(it.title) == extraSlug }
+                ?: extraFolderKey?.let { fk ->
+                    buckets.firstOrNull { fk in it.seriesFolderKeys && isFuzzySameSeriesTitle(seriesTitle, it.title, sameFolder = true) }
+                }
+                ?: buckets.firstOrNull { isFuzzySameSeriesTitle(seriesTitle, it.title, sameFolder = true) }
+            if (target == null && extraSlug.isNotEmpty()) {
                 val extraTokens = extraSlug.split("-").filter { it.length >= 2 }
-                for ((bSlug, bucket) in buckets) {
-                    if (bSlug.contains(extraSlug) || extraSlug.contains(bSlug)) {
+                for (bucket in buckets) {
+                    val bSlug = slugify(bucket.title)
+                    if (bSlug.isNotEmpty() && (bSlug.contains(extraSlug) || extraSlug.contains(bSlug))) {
                         target = bucket
                         break
                     }
@@ -643,7 +874,8 @@ object MediaParser {
             )
         }
 
-        val seriesList = buckets.entries.mapNotNull { (slug, bucket) ->
+        val usedSlugs = mutableSetOf<String>()
+        val seriesList = buckets.mapNotNull { bucket ->
             if (bucket.episodes.isEmpty() && bucket.extras.isEmpty()) return@mapNotNull null
             val seasons = bucket.episodes
                 .groupBy { it.seasonNumber }
@@ -659,11 +891,26 @@ object MediaParser {
                             else -> a.file.name.compareTo(b.file.name, ignoreCase = true)
                         }
                     }
-                    val normalized = sorted.mapIndexed { idx, ep ->
-                        if (ep.episodeNumber > 0) ep else ep.copy(episodeNumber = idx + 1)
+                    var nextNum = (sorted.maxOfOrNull { it.episodeNumber }?.coerceAtLeast(0) ?: 0) + 1
+                    val normalized = sorted.map { ep ->
+                        if (ep.episodeNumber > 0) {
+                            ep
+                        } else {
+                            val assigned = nextNum
+                            nextNum += 1
+                            ep.copy(episodeNumber = assigned)
+                        }
                     }
                     LibrarySeason(seasonNumber = seasonNum, episodes = normalized)
                 }
+
+            val baseSlug = slugify(bucket.title).ifEmpty { slugify(bucket.thumbFileId) }.ifEmpty { "series" }
+            var slug = baseSlug
+            var suffix = 2
+            while (!usedSlugs.add(slug)) {
+                slug = "$baseSlug-$suffix"
+                suffix += 1
+            }
 
             val itemId = "series:$slug"
             val override = userMetaMap[itemId]
