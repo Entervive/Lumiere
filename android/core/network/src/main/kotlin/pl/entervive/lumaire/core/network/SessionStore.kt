@@ -11,6 +11,8 @@ data class ActiveSession(
     val firebaseIdToken: String,
     val mediaSessionId: String? = null,
     val mediaSessionExpiresAt: Long = 0L,
+    val driveTokenExpiresAt: Long = 0L,
+    val firebaseTokenExpiresAt: Long = 0L,
 )
 
 /**
@@ -33,6 +35,30 @@ class SessionStore {
         _session.value = current.copy(
             mediaSessionId = sessionId,
             mediaSessionExpiresAt = expiresAt,
+        )
+    }
+
+    fun clearMediaSession() {
+        val current = _session.value ?: return
+        _session.value = current.copy(
+            mediaSessionId = null,
+            mediaSessionExpiresAt = 0L,
+        )
+    }
+
+    fun updateDriveToken(token: String, expiresAt: Long) {
+        val current = _session.value ?: return
+        _session.value = current.copy(
+            driveAccessToken = token,
+            driveTokenExpiresAt = expiresAt,
+        )
+    }
+
+    fun updateFirebaseToken(token: String, expiresAt: Long) {
+        val current = _session.value ?: return
+        _session.value = current.copy(
+            firebaseIdToken = token,
+            firebaseTokenExpiresAt = expiresAt,
         )
     }
 

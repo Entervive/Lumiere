@@ -1,6 +1,10 @@
 package pl.entervive.lumaire.core.network
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -157,7 +161,7 @@ class DriveApiClient(
                 val builder = "$DRIVE_API/files".toHttpUrl().newBuilder()
                     .addQueryParameter(
                         "q",
-                        "(mimeType contains 'video/' or name contains '.mkv' or name contains '.mp4' or name contains '.mov' or name contains '.webm' or name contains '.srt' or name contains '.vtt') and trashed = false",
+                        "(mimeType contains 'video/' or name contains '.mkv' or name contains '.mp4' or name contains '.mov' or name contains '.webm' or name contains '.avi' or name contains '.m4v' or name contains '.ts' or name contains '.m2ts' or name contains '.srt' or name contains '.vtt') and trashed = false",
                     )
                     .addQueryParameter("pageSize", "100")
                     .addQueryParameter("fields", fields)
@@ -177,29 +181,52 @@ class DriveApiClient(
 
             val parentMeta = mutableMapOf<String, Pair<String, String?>>()
             val parentIds = rawVideos.mapNotNull { it.parents.firstOrNull() }.distinct().take(80)
-            for (pid in parentIds) {
-                try {
-                    val meta = driveGet<RawDriveFile>(
-                        "$DRIVE_API/files/$pid?fields=id,name,parents&supportsAllDrives=true",
-                        accessToken,
-                    )
-                    parentMeta[meta.id] = meta.name to meta.parents.firstOrNull()
-                } catch (e: AuthExpiredException) {
-                    throw e
-                } catch (_: Exception) {
-                }
+            val sem = Semaphore(6)
+            val firstLevel = coroutineScope {
+                parentIds.map { pid ->
+                    async {
+                        sem.acquire()
+                        try {
+                            val meta = driveGet<RawDriveFile>(
+                                "$DRIVE_API/files/$pid?fields=id,name,parents&supportsAllDrives=true",
+                                accessToken,
+                            )
+                            meta.id to (meta.name to meta.parents.firstOrNull())
+                        } catch (e: AuthExpiredException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        } finally {
+                            sem.release()
+                        }
+                    }
+                }.awaitAll()
             }
+            firstLevel.filterNotNull().forEach { (id, info) -> parentMeta[id] = info }
+
             val grandIds = parentMeta.values.mapNotNull { it.second }.filter { it !in parentMeta }.distinct().take(40)
-            for (gid in grandIds) {
-                try {
-                    val meta = driveGet<RawDriveFile>(
-                        "$DRIVE_API/files/$gid?fields=id,name,parents&supportsAllDrives=true",
-                        accessToken,
-                    )
-                    parentMeta[meta.id] = meta.name to meta.parents.firstOrNull()
-                } catch (_: Exception) {
-                }
+            val secondLevel = coroutineScope {
+                grandIds.map { gid ->
+                    async {
+                        sem.acquire()
+                        try {
+                            val meta = driveGet<RawDriveFile>(
+                                "$DRIVE_API/files/$gid?fields=id,name,parents&supportsAllDrives=true",
+                                accessToken,
+                            )
+                            meta.id to (meta.name to meta.parents.firstOrNull())
+                        } catch (e: AuthExpiredException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        } finally {
+                            sem.release()
+                        }
+                    }
+                }.awaitAll()
             }
+            secondLevel.filterNotNull().forEach { (id, info) -> parentMeta[id] = info }
+
             for ((id, info) in parentMeta) {
                 val parentName = info.second?.let { parentMeta[it]?.first }
                 folderPathMap[id] = if (parentName != null) "$parentName / ${info.first}" else info.first

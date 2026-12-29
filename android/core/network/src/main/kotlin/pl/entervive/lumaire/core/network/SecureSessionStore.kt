@@ -2,13 +2,17 @@ package pl.entervive.lumaire.core.network
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import pl.entervive.lumaire.core.model.LumaireUser
+import java.security.InvalidKeyException
 import java.security.KeyStore
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -18,11 +22,12 @@ import javax.crypto.spec.GCMParameterSpec
 data class PersistedSessionHint(
     val user: LumaireUser,
     val firebaseRefreshToken: String,
+    val tvDriveRefreshToken: String? = null,
 )
 
 /**
- * Stores only the Firebase refresh token + basic user profile encrypted with
- * Android Keystore AES/GCM so closing the app doesn't force a full re-login.
+ * Stores only refresh tokens (Firebase + server-sealed TV Drive RT) + basic user profile
+ * encrypted with Android Keystore AES/GCM so closing the app doesn't force a full re-login.
  * Short-lived Google OAuth Drive access tokens and Firebase ID tokens remain strictly in memory.
  */
 class SecureSessionStore(context: Context) {
@@ -46,11 +51,17 @@ class SecureSessionStore(context: Context) {
         return gen.generateKey()
     }
 
-    fun save(user: LumaireUser, firebaseRefreshToken: String) {
+    fun save(
+        user: LumaireUser,
+        firebaseRefreshToken: String,
+        tvDriveRefreshToken: String? = null,
+    ) {
         if (firebaseRefreshToken.isBlank()) return
         try {
-            val plaintext = json.encodeToString(PersistedSessionHint(user, firebaseRefreshToken))
-                .toByteArray(Charsets.UTF_8)
+            val existingTvRt = if (tvDriveRefreshToken == null) load()?.tvDriveRefreshToken else tvDriveRefreshToken
+            val plaintext = json.encodeToString(
+                PersistedSessionHint(user, firebaseRefreshToken, existingTvRt)
+            ).toByteArray(Charsets.UTF_8)
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
             val iv = cipher.iv
@@ -59,8 +70,14 @@ class SecureSessionStore(context: Context) {
                 .putString(KEY_IV, Base64.encodeToString(iv, Base64.NO_WRAP))
                 .putString(KEY_DATA, Base64.encodeToString(encrypted, Base64.NO_WRAP))
                 .apply()
-        } catch (_: Exception) {
+        } catch (_: KeyPermanentlyInvalidatedException) {
             clear()
+        } catch (_: InvalidKeyException) {
+            clear()
+        } catch (_: AEADBadTagException) {
+            clear()
+        } catch (_: Exception) {
+            // Preserve existing session blob on transient errors
         }
     }
 
@@ -74,8 +91,19 @@ class SecureSessionStore(context: Context) {
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
             val plaintext = cipher.doFinal(encrypted).toString(Charsets.UTF_8)
             json.decodeFromString<PersistedSessionHint>(plaintext)
-        } catch (_: Exception) {
+        } catch (_: AEADBadTagException) {
             clear()
+            null
+        } catch (_: InvalidKeyException) {
+            clear()
+            null
+        } catch (_: KeyPermanentlyInvalidatedException) {
+            clear()
+            null
+        } catch (_: SerializationException) {
+            clear()
+            null
+        } catch (_: Exception) {
             null
         }
     }

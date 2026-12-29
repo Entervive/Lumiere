@@ -35,6 +35,26 @@ import pl.entervive.lumaire.core.model.WatchProgress
 @Serializable
 data class MediaSessionResponse(val sessionId: String, val expiresAt: Long)
 
+class SyncAuthExpiredException(message: String = "Cloud sync session expired.") : Exception(message)
+
+@Serializable
+data class TvRefreshResponse(
+    val driveAccessToken: String,
+    val driveTokenExpiresAt: Long,
+    val mediaSessionId: String,
+    val mediaSessionExpiresAt: Long,
+    val tvDriveRefreshToken: String? = null,
+)
+
+@Serializable
+data class SyncBatchPayload(
+    val progress: List<WatchProgress> = emptyList(),
+    val seriesState: List<SeriesStateRecord> = emptyList(),
+    val collections: List<UserCollection> = emptyList(),
+    val itemMeta: List<SyncItemMetaDto> = emptyList(),
+    val artwork: List<SyncArtworkDto> = emptyList(),
+)
+
 @Serializable
 private data class ImdbSearchResponse(val results: List<ImdbSearchCandidate> = emptyList())
 
@@ -64,7 +84,7 @@ private data class OnlineSubtitleSearchResponse(
 data class SyncPreferencesPayload(
     val autoplayNext: Boolean = true,
     val defaultSpeed: Double = 1.0,
-    val rememberSubtitles: Boolean = true,
+    val rememberSubtitles: Boolean = false,
     val autoSkipIntro: Boolean = false,
     val autoSkipRecap: Boolean = false,
     val subtitleSize: String = "md",
@@ -156,28 +176,89 @@ class LumaireApiClient(
         }
     }
 
-    fun streamUrl(sessionId: String, fileId: String, mode: PlaybackMode, startSec: Double = 0.0): String =
-        when (mode) {
-            PlaybackMode.DIRECT -> "${baseUrl()}/api/drive/stream/$sessionId/$fileId"
-            PlaybackMode.AUDIO_REMUX -> buildString {
-                append("${baseUrl()}/api/drive/transcode/$sessionId/$fileId?mode=audio-remux")
-                if (startSec > 1.0) append("&start=${startSec.toLong()}")
-            }
-            PlaybackMode.TRANSCODE -> buildString {
-                append("${baseUrl()}/api/drive/transcode/$sessionId/$fileId?mode=transcode")
-                if (startSec > 1.0) append("&start=${startSec.toLong()}")
-            }
-        }
+    private fun toRelativeIfOwnMetadata(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        val prefix = "${baseUrl()}/api/metadata/"
+        return if (url.startsWith(prefix)) "/api/metadata/${url.removePrefix(prefix)}" else url
+    }
 
-    fun subtitleUrl(sessionId: String, fileId: String): String =
-        "${baseUrl()}/api/drive/subtitle/$sessionId/$fileId"
+    private fun encodedSyncUrl(vararg segments: String): String {
+        val builder = "${baseUrl()}/api/sync/v1".toHttpUrl().newBuilder()
+        for (seg in segments) builder.addPathSegment(seg)
+        return builder.build().toString()
+    }
+
+    fun streamUrl(
+        sessionId: String,
+        fileId: String,
+        mode: PlaybackMode,
+        startSec: Double = 0.0,
+        surround: Boolean = false,
+    ): String {
+        val builder = baseUrl().toHttpUrl().newBuilder()
+            .addPathSegment("api")
+            .addPathSegment("drive")
+        return when (mode) {
+            PlaybackMode.DIRECT -> builder
+                .addPathSegment("stream")
+                .addPathSegment(sessionId)
+                .addPathSegment(fileId)
+                .build()
+                .toString()
+            PlaybackMode.AUDIO_REMUX -> builder
+                .addPathSegment("transcode")
+                .addPathSegment(sessionId)
+                .addPathSegment(fileId)
+                .addQueryParameter("mode", "audio-remux")
+                .apply {
+                    if (startSec > 0.25) addQueryParameter("start", "%.2f".format(java.util.Locale.US, startSec))
+                    if (surround) addQueryParameter("surround", "1")
+                }
+                .build()
+                .toString()
+            PlaybackMode.TRANSCODE -> builder
+                .addPathSegment("transcode")
+                .addPathSegment(sessionId)
+                .addPathSegment(fileId)
+                .addQueryParameter("mode", "transcode")
+                .apply {
+                    if (startSec > 0.25) addQueryParameter("start", "%.2f".format(java.util.Locale.US, startSec))
+                    if (surround) addQueryParameter("surround", "1")
+                }
+                .build()
+                .toString()
+        }
+    }
+
+    fun subtitleUrl(sessionId: String, fileId: String, offsetSec: Double = 0.0): String =
+        baseUrl().toHttpUrl().newBuilder()
+            .addPathSegment("api")
+            .addPathSegment("drive")
+            .addPathSegment("subtitle")
+            .addPathSegment(sessionId)
+            .addPathSegment(fileId)
+            .apply {
+                if (offsetSec > 0.25) addQueryParameter("offset", "%.2f".format(java.util.Locale.US, offsetSec))
+            }
+            .build()
+            .toString()
 
     fun driveThumbUrl(sessionId: String, fileId: String): String =
-        "${baseUrl()}/api/drive/thumb/$sessionId/$fileId"
+        baseUrl().toHttpUrl().newBuilder()
+            .addPathSegment("api")
+            .addPathSegment("drive")
+            .addPathSegment("thumb")
+            .addPathSegment(sessionId)
+            .addPathSegment(fileId)
+            .build()
+            .toString()
 
-    fun onlineSubtitleUrl(rawUrl: String): String =
+    fun onlineSubtitleUrl(rawUrl: String, offsetSec: Double = 0.0): String =
         "${baseUrl()}/api/subtitles/fetch".toHttpUrl().newBuilder()
             .addQueryParameter("url", rawUrl)
+            .apply {
+                if (offsetSec > 0.25) addQueryParameter("offset", "%.2f".format(java.util.Locale.US, offsetSec))
+            }
             .build()
             .toString()
 
@@ -285,8 +366,14 @@ class LumaireApiClient(
         if (sessionId.isNullOrBlank()) return
         withContext(Dispatchers.IO) {
             try {
+                val url = baseUrl().toHttpUrl().newBuilder()
+                    .addPathSegment("api")
+                    .addPathSegment("drive")
+                    .addPathSegment("media-session")
+                    .addPathSegment(sessionId)
+                    .build()
                 val req = Request.Builder()
-                    .url("${baseUrl()}/api/drive/media-session/$sessionId")
+                    .url(url)
                     .delete()
                     .build()
                 httpClient.newCall(req).execute().close()
@@ -298,8 +385,15 @@ class LumaireApiClient(
     suspend fun probeMedia(sessionId: String, fileId: String): ProbeInfo? =
         withContext(Dispatchers.IO) {
             try {
+                val url = baseUrl().toHttpUrl().newBuilder()
+                    .addPathSegment("api")
+                    .addPathSegment("drive")
+                    .addPathSegment("probe")
+                    .addPathSegment(sessionId)
+                    .addPathSegment(fileId)
+                    .build()
                 val req = Request.Builder()
-                    .url("${baseUrl()}/api/drive/probe/$sessionId/$fileId")
+                    .url(url)
                     .build()
                 httpClient.newCall(req).execute().use { res ->
                     if (!res.isSuccessful) return@withContext null
@@ -405,6 +499,7 @@ class LumaireApiClient(
                 .header("Authorization", "Bearer $firebaseIdToken")
                 .build()
             httpClient.newCall(req).execute().use { res ->
+                if (res.code == 401) throw SyncAuthExpiredException()
                 val body = res.body?.string().orEmpty()
                 if (!res.isSuccessful) throw IllegalStateException(parseError(body, "Cloud sync failed (${res.code})."))
                 json.decodeFromString<SyncSnapshotResponse>(body)
@@ -437,23 +532,38 @@ class LumaireApiClient(
             connectedFolders = folders,
             updatedAt = updatedAt,
         )
-        authedPut(firebaseIdToken, "${baseUrl()}/api/sync/v1/preferences", json.encodeToString(payload))
+        authedPut(firebaseIdToken, encodedSyncUrl("preferences"), json.encodeToString(payload))
     }
 
     suspend fun putProgress(firebaseIdToken: String, progress: WatchProgress) =
         withContext(Dispatchers.IO) {
             authedPut(
                 firebaseIdToken,
-                "${baseUrl()}/api/sync/v1/progress/${progress.fileId}",
+                encodedSyncUrl("progress", progress.fileId),
                 json.encodeToString(progress),
             )
+        }
+
+    suspend fun deleteProgress(firebaseIdToken: String, fileId: String) =
+        withContext(Dispatchers.IO) {
+            val req = Request.Builder()
+                .url(encodedSyncUrl("progress", fileId))
+                .header("Authorization", "Bearer $firebaseIdToken")
+                .delete()
+                .build()
+            httpClient.newCall(req).execute().use { res ->
+                if (res.code == 401) throw SyncAuthExpiredException()
+                if (!res.isSuccessful && res.code != 404) {
+                    throw IllegalStateException(parseError(res.body?.string().orEmpty(), "Sync delete failed (${res.code})."))
+                }
+            }
         }
 
     suspend fun putSeriesState(firebaseIdToken: String, state: SeriesStateRecord) =
         withContext(Dispatchers.IO) {
             authedPut(
                 firebaseIdToken,
-                "${baseUrl()}/api/sync/v1/series-state/${state.seriesKey}",
+                encodedSyncUrl("series-state", state.seriesKey),
                 json.encodeToString(state),
             )
         }
@@ -462,8 +572,30 @@ class LumaireApiClient(
         withContext(Dispatchers.IO) {
             authedPut(
                 firebaseIdToken,
-                "${baseUrl()}/api/sync/v1/collections/${col.id}",
+                encodedSyncUrl("collections", col.id),
                 json.encodeToString(col),
+            )
+        }
+
+    suspend fun putItemMeta(firebaseIdToken: String, itemId: String, meta: ItemUserMeta) =
+        withContext(Dispatchers.IO) {
+            val dto = SyncItemMetaDto(
+                itemId = itemId,
+                title = meta.title,
+                year = meta.year,
+                overview = meta.overview,
+                directorNote = meta.directorNote,
+                genres = meta.genres,
+                pace = meta.dimensions?.pace,
+                mood = meta.dimensions?.mood,
+                complexity = meta.dimensions?.complexity,
+                manuallyTagged = meta.manuallyTagged,
+                updatedAt = if (meta.updatedAt > 0L) meta.updatedAt else System.currentTimeMillis(),
+            )
+            authedPut(
+                firebaseIdToken,
+                encodedSyncUrl("meta", itemId),
+                json.encodeToString(dto),
             )
         }
 
@@ -473,8 +605,8 @@ class LumaireApiClient(
                 itemId = itemId,
                 imdbId = art.imdbId,
                 matchedTitle = art.matchedTitle,
-                posterUrl = art.posterUrl,
-                backdropUrl = art.backdropUrl,
+                posterUrl = toRelativeIfOwnMetadata(art.posterUrl),
+                backdropUrl = toRelativeIfOwnMetadata(art.backdropUrl),
                 overview = art.overview,
                 cast = art.cast,
                 genres = art.genres,
@@ -486,9 +618,32 @@ class LumaireApiClient(
             )
             authedPut(
                 firebaseIdToken,
-                "${baseUrl()}/api/sync/v1/artwork/$itemId",
+                encodedSyncUrl("artwork", itemId),
                 json.encodeToString(dto),
             )
+        }
+
+    suspend fun postSyncBatch(firebaseIdToken: String, batch: SyncBatchPayload) =
+        withContext(Dispatchers.IO) {
+            val normalizedBatch = batch.copy(
+                artwork = batch.artwork.map {
+                    it.copy(
+                        posterUrl = toRelativeIfOwnMetadata(it.posterUrl),
+                        backdropUrl = toRelativeIfOwnMetadata(it.backdropUrl),
+                    )
+                },
+            )
+            val req = Request.Builder()
+                .url(encodedSyncUrl("batch"))
+                .header("Authorization", "Bearer $firebaseIdToken")
+                .post(json.encodeToString(normalizedBatch).toRequestBody(jsonMediaType))
+                .build()
+            httpClient.newCall(req).execute().use { res ->
+                if (res.code == 401) throw SyncAuthExpiredException()
+                if (!res.isSuccessful) {
+                    throw IllegalStateException(parseError(res.body?.string().orEmpty(), "Batch sync failed (${res.code})."))
+                }
+            }
         }
 
     private fun authedPut(firebaseIdToken: String, url: String, jsonBody: String) {
@@ -498,6 +653,7 @@ class LumaireApiClient(
             .put(jsonBody.toRequestBody(jsonMediaType))
             .build()
         httpClient.newCall(req).execute().use { res ->
+            if (res.code == 401) throw SyncAuthExpiredException()
             if (!res.isSuccessful) {
                 throw IllegalStateException(parseError(res.body?.string().orEmpty(), "Sync request failed (${res.code})."))
             }
@@ -548,11 +704,13 @@ class LumaireApiClient(
         driveAccessToken: String,
         displayName: String?,
         connectedFolders: List<ConnectedFolder> = emptyList(),
+        firebaseRefreshToken: String? = null,
     ): String = withContext(Dispatchers.IO) {
         val body = buildJsonObject {
             put("code", code.uppercase().filter { it.isLetterOrDigit() }.take(6))
             put("firebaseIdToken", firebaseIdToken)
             put("driveAccessToken", driveAccessToken)
+            if (!firebaseRefreshToken.isNullOrBlank()) put("firebaseRefreshToken", firebaseRefreshToken)
             if (!displayName.isNullOrBlank()) put("displayName", displayName)
             if (connectedFolders.isNotEmpty()) {
                 put(
@@ -588,10 +746,37 @@ class LumaireApiClient(
         }
     }
 
+    suspend fun refreshTvDriveSession(
+        firebaseIdToken: String,
+        tvDriveRefreshToken: String,
+    ): TvRefreshResponse = withContext(Dispatchers.IO) {
+        val body = buildJsonObject {
+            put("firebaseIdToken", firebaseIdToken)
+            put("tvDriveRefreshToken", tvDriveRefreshToken)
+        }.toString()
+        val req = Request.Builder()
+            .url("${baseUrl()}/api/tv-auth/refresh")
+            .post(body.toRequestBody(jsonMediaType))
+            .build()
+        httpClient.newCall(req).execute().use { res ->
+            val raw = res.body?.string().orEmpty()
+            if (res.code == 401) throw AuthExpiredException(parseError(raw, "TV Drive session expired."))
+            if (!res.isSuccessful) throw IllegalStateException(parseError(raw, "Unable to refresh TV Drive session (${res.code})."))
+            json.decodeFromString<TvRefreshResponse>(raw)
+        }
+    }
+
     suspend fun pollTvPairSession(sessionId: String, pollSecret: String): TvPollResponse =
         withContext(Dispatchers.IO) {
+            val url = baseUrl().toHttpUrl().newBuilder()
+                .addPathSegment("api")
+                .addPathSegment("tv-auth")
+                .addPathSegment("sessions")
+                .addPathSegment(sessionId)
+                .addPathSegment("status")
+                .build()
             val req = Request.Builder()
-                .url("${baseUrl()}/api/tv-auth/sessions/$sessionId/status")
+                .url(url)
                 .header("X-TV-Poll-Secret", pollSecret)
                 .build()
             httpClient.newCall(req).execute().use { res ->
@@ -609,8 +794,14 @@ class LumaireApiClient(
     suspend fun cancelTvPairSession(sessionId: String, pollSecret: String) {
         withContext(Dispatchers.IO) {
             try {
+                val url = baseUrl().toHttpUrl().newBuilder()
+                    .addPathSegment("api")
+                    .addPathSegment("tv-auth")
+                    .addPathSegment("sessions")
+                    .addPathSegment(sessionId)
+                    .build()
                 val req = Request.Builder()
-                    .url("${baseUrl()}/api/tv-auth/sessions/$sessionId")
+                    .url(url)
                     .header("X-TV-Poll-Secret", pollSecret)
                     .delete()
                     .build()

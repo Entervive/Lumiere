@@ -1,6 +1,11 @@
 package pl.entervive.lumaire.core.network
 
 import android.content.Context
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import pl.entervive.lumaire.core.model.ArtworkMetadata
@@ -17,8 +22,10 @@ import pl.entervive.lumaire.core.model.WatchProgress
  * Persists non-secret library cache and user preferences locally.
  * OAuth access tokens and Firebase ID tokens are intentionally excluded.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class LocalPrefsStore(context: Context) {
     private val prefs = context.getSharedPreferences("lumaire_cache_v1", Context.MODE_PRIVATE)
+    private val writeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
@@ -83,7 +90,28 @@ class LocalPrefsStore(context: Context) {
     fun saveArtworkMap(map: Map<String, ArtworkMetadata>) = writeJson(KEY_ARTWORK, map)
 
     fun clearHistory() {
-        prefs.edit().remove(KEY_PROGRESS).apply()
+        writeScope.launch {
+            prefs.edit().remove(KEY_PROGRESS).apply()
+        }
+    }
+
+    fun clearUserData() {
+        writeScope.launch {
+            prefs.edit()
+                .remove(KEY_PREFS_UPDATED_AT)
+                .remove(KEY_LAST_CLOUD_SYNC)
+                .remove(KEY_SETTINGS)
+                .remove(KEY_ENHANCEMENTS)
+                .remove(KEY_FOLDERS)
+                .remove(KEY_FILES)
+                .remove(KEY_SYNC_SUMMARY)
+                .remove(KEY_PROGRESS)
+                .remove(KEY_COLLECTIONS)
+                .remove(KEY_COLLECTION_TOMBSTONES)
+                .remove(KEY_USER_META)
+                .remove(KEY_ARTWORK)
+                .apply()
+        }
     }
 
     private inline fun <reified T> readJson(key: String): T? {
@@ -96,7 +124,12 @@ class LocalPrefsStore(context: Context) {
     }
 
     private inline fun <reified T> writeJson(key: String, value: T) {
-        prefs.edit().putString(key, json.encodeToString(value)).apply()
+        writeScope.launch {
+            try {
+                prefs.edit().putString(key, json.encodeToString(value)).apply()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     companion object {

@@ -336,7 +336,7 @@ data class PlayerEnhancements(
 data class PlayerSettings(
     val autoplayNext: Boolean = true,
     val defaultSpeed: Double = 1.0,
-    val rememberSubtitles: Boolean = true,
+    val rememberSubtitles: Boolean = false,
     val autoSkipIntro: Boolean = false,
     val autoSkipRecap: Boolean = false,
 )
@@ -411,12 +411,16 @@ data class TvPollResponse(
     val expiresAt: Long? = null,
     val driveAccessToken: String? = null,
     val firebaseIdToken: String? = null,
+    val firebaseRefreshToken: String? = null,
+    val tvDriveRefreshToken: String? = null,
     val mediaSessionId: String? = null,
     val mediaSessionExpiresAt: Long? = null,
     val connectedFolders: List<ConnectedFolder> = emptyList(),
     val user: LumaireUser? = null,
     val error: String? = null,
 )
+
+const val ALL_VIDEOS_FOLDER_ID = "__all_videos__"
 
 enum class CloudSyncStatus(val label: String) {
     IDLE("Ready to sync"),
